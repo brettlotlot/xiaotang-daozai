@@ -222,12 +222,25 @@ pub(super) struct MockInput {
     #[serde(rename = "inputState")]
     pub(super) input_state: Option<crate::input::PluginInputState>,
     pub(super) sources: Option<BTreeMap<String, Value>>,
+    /// --plugin-test --input mock.json 里模拟一次按钮点击。
+    pub(super) action: Option<MockAction>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MockAction {
+    pub(super) id: String,
+    #[serde(default)]
+    pub(super) form: Values,
 }
 
 impl MockInput {
     pub(super) fn apply(&self, input: &mut Value) -> Option<bool> {
         if let Some(now) = self.now {
             input["now"] = json!(now);
+        }
+        if let Some(action) = &self.action {
+            input["action"] = json!({ "id": &action.id, "form": &action.form });
         }
         let sources = self.sources.as_ref()?;
         input["sources"] = json!(sources);

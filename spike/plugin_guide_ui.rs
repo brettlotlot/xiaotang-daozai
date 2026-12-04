@@ -246,7 +246,9 @@ fn sdk_capabilities(ui: &mut egui::Ui) {
             #[cfg(windows)]
             ("一次性提醒", "可发出提醒，由岛仔按用户的通知和正文设置显示。"),
             #[cfg(windows)]
-            ("授权取数", "只读用户选定的文件、本机 HTTP 或白名单内的 HTTPS。HTTPS 最多 3 个 GET 来源，可调刷新间隔，密钥由 Windows 托管。"),
+            ("授权取数", "只读用户选定的文件、本机 HTTP 或白名单内的 HTTPS。HTTPS 最多 3 个来源（默认 GET），可调刷新间隔，密钥由 Windows 托管。"),
+            #[cfg(windows)]
+            ("网络动作 · 实验", "状态页可由用户点击触发一次 POST，请求体由宿主按 JSON 模板构造；须声明 network 能力与表单字段白名单，禁止定时触发。"),
             ("AI 额度", "为现有 AI 额度面板添加自定义数据来源。"),
         ]),
         ("资源与接入", &[

@@ -99,6 +99,11 @@ fn source_destination(ui: &mut egui::Ui, source: &source_https::NetworkSource) {
         let text = format!("{header}: {value}");
         ui.add(egui::Label::new(&text).truncate()).on_hover_text(&text);
     }
+    if source.is_action_source() {
+        settings_hint(ui, crate::tr!("POST · 仅点击按钮时发送一次", "POST · sent once per button click"));
+        let fields = source.fields.join("、");
+        settings_hint(ui, &crate::tr!("你输入的内容会发送到该域名：{}", "Your input will be sent to this domain: {}"; &fields));
+    }
 }
 
 #[cfg(windows)]

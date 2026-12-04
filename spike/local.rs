@@ -703,6 +703,15 @@ impl Manifest {
             } else if https {
                 return Err(fail("HTTPS 数据源需要声明 network"));
             }
+            // 一次性 POST 数据源与 network 能力必须成对声明，且只能挂在已授权的 HTTPS 状态页插件上。
+            let network_capability = m.has_capability("network");
+            let action_source = m.network.as_ref().is_some_and(|network| network.has_action_source());
+            if network_capability != action_source {
+                return Err(fail("network 能力与动作触发的 POST 数据源须同时声明"));
+            }
+            if network_capability && (!https || !action || m.owner != "status") {
+                return Err(fail("network 数据源需要 HTTPS 授权、action 能力和状态页归属"));
+            }
             if let Some(attribution) = &m.attribution {
                 if !https || !m.network.as_ref().is_some_and(|network| attribution.valid(network)) {
                     return Err(fail("数据来源标注须使用已声明的 HTTPS 域名和有效名称"));
@@ -1199,9 +1208,17 @@ impl Package {
             }
         }
         let keyboard_event = call.host_event_id(EventName::KeyboardKey).is_some();
+        let is_action = matches!(&call, Call::Action { .. } | Call::Interaction { .. });
+        // 动作触发的一次性来源没有定时就绪状态；请求失败时也要让脚本有机会显示错误，
+        // 不能因为 !source_ready 把整张状态页撤下。
+        #[cfg(windows)]
+        let oneshot_ready = is_action && self.manifest.network.as_ref()
+            .is_some_and(|network| network.has_action_source());
+        #[cfg(not(windows))]
+        let oneshot_ready = false;
         let invocation = call.prepare(&mut input);
         let mocked_ready = mock.and_then(|mock| mock.apply(&mut input));
-        let ready = !require_source || mocked_ready.unwrap_or(source_ready);
+        let ready = !require_source || mocked_ready.unwrap_or(source_ready || oneshot_ready);
         let raw = devtools::run_script(
             self.source.as_bytes(), &self.manifest.entry, input.to_string(), invocation, logs,
         )?;
@@ -2461,6 +2478,37 @@ impl LocalPlugins {
                     },
                     (None, None) => SourceInput::Unconfigured,
                 };
+                // 用户点击动作时，按 onAction 匹配一次性来源，由宿主发一次请求。
+                // 结果合并进 Multiple，脚本照旧从 input.sources[key] 读响应正文。
+                #[cfg(windows)]
+                let source = if let Call::Action { id: action_id, form, .. } = &call {
+                    let authorized = matches!(r.source_grant(), Some(SourceGrant::HttpsSources { .. }));
+                    if let (true, Some(network)) = (authorized, r.network()) {
+                        if let Some(action_source) = network.action_source(action_id) {
+                            let outcome = network.read_action(
+                                &r.package.as_ref().unwrap().manifest.id,
+                                action_source, &r.values, form, &worker_cancelled,
+                            );
+                            let state = match outcome {
+                                Ok(Some(text)) => SourceInput::Ready { text },
+                                Ok(None) => SourceInput::Unconfigured,
+                                Err(_) => SourceInput::Offline,
+                            };
+                            let mut map = match source {
+                                SourceInput::Multiple(map) => map,
+                                _ => BTreeMap::new(),
+                            };
+                            map.insert(action_source.key.clone(), state);
+                            SourceInput::Multiple(map)
+                        } else {
+                            source
+                        }
+                    } else {
+                        source
+                    }
+                } else {
+                    source
+                };
                 if worker_cancelled.load(Ordering::Acquire) {
                     return Err("读取已取消".into());
                 }
@@ -2474,6 +2522,7 @@ impl LocalPlugins {
                 let mut logs = Vec::new();
                 #[cfg(windows)]
                 let status_offline = package.manifest.is_status_page()
+                    && !is_action
                     && matches!(&source, SourceInput::Multiple(_))
                     && !source.ready();
                 #[cfg(windows)]

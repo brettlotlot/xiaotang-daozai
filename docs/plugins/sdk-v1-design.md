@@ -184,9 +184,16 @@ JS 卡片可用空权限，或申请一个本地只读数据源。材质插件�
 - `file` 读取系统选择器选中的一个 UTF-8 文件，拒绝网络盘、目录和重解析路径。数据文件可以在原路径更新。
 - `loopback` 对用户确认的完整地址做 GET，例如 `http://127.0.0.1:8080/status`。支持 `127.0.0.1`、`[::1]` 和 `localhost`，直接连接回环地址，设置 2 秒请求预算，拒绝重定向、URL 账号密码和非回环地址。
 - `file` 和 `loopback` 的读取上限均为 128 KiB。
-- `https` · 实验。清单在 `network.hosts` 列出 1 至 4 个完整域名，由用户一次授权 `network.sources` 声明的 1 至 3 个 GET 来源。每个来源使用唯一 `key`，路径和查询串可以用 `{settings.设置键}` 引用清单中声明的设置值，宿主按 UTF-8 百分号编码。旧清单仍可使用 `network.url` 预填单一地址。
+- `https` · 实验。清单在 `network.hosts` 列出 1 至 4 个完整域名，由用户一次授权 `network.sources` 声明的 1 至 3 个来源（默认 GET）。每个来源使用唯一 `key`，路径和查询串可以用 `{settings.设置键}` 引用清单中声明的设置值，宿主按 UTF-8 百分号编码。旧清单仍可使用 `network.url` 预填单一地址。
 - HTTPS 每次请求都按白名单核对地址，只连接解析出的公网地址，使用 443 端口。每个来源禁用代理和重定向，超时 10 秒，响应最多 256 KiB UTF-8。
 - 脚本收到状态和响应文本。路径、地址、密钥及文件和网络操作留在宿主。
+
+**动作触发的 POST 来源（实验）**：需要向大模型 `/chat/completions` 之类接口提交请求体时，来源可声明 `method: "POST"`、`trigger: "action"`、`onAction`（状态页按钮 ID）、`fields`（表单字段白名单）与 `body`（JSON 模板）。清单还须声明 `network`、`action`、`status.page` 能力，`owner` 为 `status`，并保持 `permissions.source.read: "https"`。
+
+- POST 与 `trigger: "action"` 必须同时出现，**禁止定时 POST**；每次仅由用户点击对应按钮触发一次，不进入定时缓存与退避。
+- `body` 的字符串值可引用 `{settings.键}`、`{time.键}` 和 `{form.字段}`，其中 `{form.*}` 只能引用 `fields` 列出的字段；指向凭据的 `{settings.*key*}` 之类引用会被拒绝。宿主先展开成 JSON 值再一次性序列化，引号、换行和反斜杠由序列化器转义，不做字符串拼接。
+- 请求体（≤ 32 KiB）、深度（≤ 8）、模板字符串（≤ 2048 字符）、表单值（≤ 8 KiB）都有上限；`Content-Type` 由宿主固定，公开请求头白名单不变。
+- 请求体与响应都不写入记录、日志或错误文本；响应照旧注入 `input.sources[key]`。授权弹窗会明确显示目标域名、POST 以及会被外发的输入字段。
 
 每个 HTTPS 来源都可以选择自己的凭据。在 `network.credentials` 声明 1 至 3 个条目，每个条目填写 `id`、给用户看的 `label`、请求头 `header`，有前缀时再填 `prefix`。ID 以英文字母开头，后面可用英文字母、数字、下划线或连字符，最多 40 个字符，忽略大小写后也须唯一。每个 `sources[].credential` 填写大小写完全相同的 ID。多个来源可以复用同一份凭据，省略引用的来源匿名访问。例如一个插件同时展示 DeepSeek 余额与用量时，可让余额来源引用 API Key，用量来源单独引用用户授权的会话令牌。
 
@@ -563,6 +570,8 @@ JS 插件和无线设备兼容包可在 `api: 2` 的清单中用 `settingsInfo` 
 在「设置 → 插件 → 开发者工具」打开「监视文件变化」。保存本地安装的插件清单、入口或包内数据文件后，岛仔会自动重载并保留私有数据。脚本可调用 `console.log(...values)`，每次最多 20 行、每行 200 字。开发者工具保留最近 100 行，日志只在本次运行期间可见。
 
 运行 `daozai.exe --plugin-test plugin.json` 可试跑 JavaScript 插件的 `refresh`，查看返回值、运行耗时、报错位置及能力自检。追加 `--input mock.json` 传入可选的 `settings`、`storage`、`now`（Unix 毫秒）、`inputState` 和 `sources`。只读 `input.source` 的插件可用 `{"sources":{"default":{"status":"ready","text":"模拟响应"}}}` 试跑。
+
+动作触发的 POST 来源也能离线试跑：在 `mock.json` 给出 `action`（含 `id` 与 `form`），并用 `sources` 模拟一次性请求的响应。此时 `--plugin-test` 改跑 `action(__input)`，输出标记为 `action 用时 ... ms`；宿主不会在本地联网发请求，请求体模板只做静态校验。
 
 先保留业务算法和测试，再把输入、展示结果和存储写成函数。喝水提醒原有设置限制为 5 至 180 分钟，可在清单的数字设置中声明范围，函数读取用户输入并返回展示内容。
 

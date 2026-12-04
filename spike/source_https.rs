@@ -29,6 +29,40 @@ pub(super) const MIN_REFRESH_SECONDS: u32 = 60;
 pub(super) const MAX_REFRESH_SECONDS: u32 = 86400;
 pub(super) const REFRESH_FIELD: &str = "";
 
+// 动作触发来源：请求体模板与单次请求的上限。
+const BODY_LIMIT: usize = 32 * 1024;
+const FIELD_LIMIT: usize = 8 * 1024;
+const MAX_BODY_DEPTH: usize = 8;
+const MAX_BODY_STRING: usize = 2048;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub(super) enum RequestMethod {
+    #[default]
+    Get,
+    Post,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum SourceTrigger {
+    #[default]
+    Timer,
+    Action,
+}
+
+impl RequestMethod {
+    fn is_get(&self) -> bool {
+        *self == Self::Get
+    }
+}
+
+impl SourceTrigger {
+    fn is_timer(&self) -> bool {
+        *self == Self::Timer
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(super) struct Network {
@@ -61,8 +95,10 @@ pub(super) struct Network {
     pub(super) min_refresh_seconds: Option<u32>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+// body 是 serde_json::Value，只实现 PartialEq（Number 可能是浮点），
+// 因此本结构体不再派生 Eq；SourceGrant 同步去掉 Eq。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(super) struct NetworkSource {
     pub(super) key: String,
     pub(super) url: String,
@@ -70,6 +106,23 @@ pub(super) struct NetworkSource {
     pub(super) credential: Option<String>,
     #[serde(default, deserialize_with = "super::source_request::read_headers", skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "RequestMethod::is_get")]
+    pub(super) method: RequestMethod,
+    #[serde(default, skip_serializing_if = "SourceTrigger::is_timer")]
+    pub(super) trigger: SourceTrigger,
+    #[serde(default, deserialize_with = "super::present_value", skip_serializing_if = "Option::is_none")]
+    pub(super) on_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) fields: Vec<String>,
+    #[serde(default, deserialize_with = "super::present_value", skip_serializing_if = "Option::is_none")]
+    pub(super) body: Option<Value>,
+}
+
+impl NetworkSource {
+    /// 仅由用户点击触发的一次性请求来源。
+    pub(super) fn is_action_source(&self) -> bool {
+        self.trigger == SourceTrigger::Action
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -182,9 +235,111 @@ impl Network {
                             && (source.credential.is_none() || self.credentials.is_some() && credential.is_some())
                             && super::source_request::valid_headers(&source.headers)
                             && credential.is_none_or(|config| source.headers.keys().all(|name| !name.eq_ignore_ascii_case(&config.header)))
+                            && self.valid_request(source)
                             && self.expand(&source.url, settings).is_ok()
                     })
             })
+    }
+
+    /// 动作触发来源的额外校验：POST 与「仅点击触发」绑定，请求体模板只能引用允许的表单字段。
+    fn valid_request(&self, source: &NetworkSource) -> bool {
+        let post = source.method == RequestMethod::Post;
+        let oneshot = source.trigger == SourceTrigger::Action;
+        if post != oneshot {
+            return false;
+        }
+        if !post {
+            return source.body.is_none() && source.on_action.is_none() && source.fields.is_empty();
+        }
+        if source.body.is_none()
+            || source.on_action.as_deref().is_none_or(|id| !valid_key(id))
+            || source.fields.is_empty()
+            || source.fields.len() > 8
+            || source.fields.iter().any(|field| !valid_key(field))
+            // 短效令牌换取依赖定时缓存；一次性动作请求不走缓存，
+            // 明确拒绝，避免把长期主密钥当成令牌直接发往接口。
+            || self.credential_for(Some(source)).is_some_and(|config| config.exchange.is_some())
+        {
+            return false;
+        }
+        source.body.as_ref().is_some_and(|body| {
+            body.is_object() && valid_body(body, &source.fields, 0)
+        })
+    }
+
+    /// 找到与本次点击匹配的一次性来源。
+    pub(super) fn action_source(&self, action: &str) -> Option<&NetworkSource> {
+        self.sources.as_ref()?.iter().find(|source| {
+            source.trigger == SourceTrigger::Action
+                && source.on_action.as_deref() == Some(action)
+        })
+    }
+
+    /// 是否存在只能由用户点击触发的来源。这类来源没有定时就绪状态，
+    /// 宿主不能用「数据源未就绪」把整张状态页撤下。
+    pub(super) fn has_action_source(&self) -> bool {
+        self.sources.as_ref().is_some_and(|sources| {
+            sources.iter().any(|source| source.trigger == SourceTrigger::Action)
+        })
+    }
+
+    /// 由宿主发一次动作请求；脚本只拿到响应正文。不写入 FetchState 缓存与退避。
+    pub(super) fn read_action(
+        &self,
+        id: &str,
+        source: &NetworkSource,
+        settings: &Values,
+        form: &Values,
+        cancelled: &AtomicBool,
+    ) -> io::Result<Option<String>> {
+        check_cancelled(cancelled)?;
+        let now = chrono::Utc::now();
+        let url = self.expand_at(&source.url, settings, now)?;
+        let template = source.body.as_ref().ok_or_else(|| io::Error::other("请求体模板缺失"))?;
+        let body = expand_body(template, settings, form, now)?;
+        let started = Instant::now();
+        let deadline = started + TIMEOUT;
+        let remaining = request_budget(deadline)?;
+        let secret = match self.credential_for(Some(source)) {
+            Some(config) => {
+                let key = secret_key(id, source.credential.as_deref().unwrap_or_default());
+                let Some(raw) = load_secret(&key)? else {
+                    return Ok(None);
+                };
+                let value = config.header_value(&raw)?;
+                Some((config.header.clone(), raw, value))
+            }
+            None => None,
+        };
+        let agent = https_agent(deadline, false);
+        let mut request = match source.method {
+            RequestMethod::Get => agent.get(url.as_str()),
+            RequestMethod::Post => agent.post(url.as_str()),
+        }
+        .timeout(remaining)
+        .set("Accept", "application/json, text/plain")
+        .set("Accept-Encoding", "identity");
+        for (name, value) in &source.headers {
+            request = request.set(name.as_str(), value.as_str());
+        }
+        if source.method == RequestMethod::Post {
+            request = request.set("Content-Type", "application/json; charset=utf-8");
+        }
+        if let Some((header, _, value)) = &secret {
+            request = request.set_sensitive(header.as_str(), value.as_str());
+        }
+        check_cancelled(cancelled)?;
+        let response = if source.method == RequestMethod::Post {
+            request.send_string(&body)
+        } else {
+            request.call()
+        }
+        .map_err(|_| io::Error::other("HTTPS 数据源无法读取"))?;
+        let text = response_text(response, cancelled)?;
+        if secret.as_ref().is_some_and(|(_, raw, _)| contains_secret(&text, raw)) {
+            return Err(io::Error::other("HTTPS 数据源返回了凭据"));
+        }
+        Ok(Some(text))
     }
 
     pub(super) fn only_hosts(&self) -> bool {
@@ -276,29 +431,50 @@ impl Network {
     ) -> SourceInput {
         let now = chrono::Utc::now();
         let sources = self.sources.as_deref().unwrap_or_default();
+        // 动作触发来源不参与定时读取：它们只在用户点击时发一次请求，
+        // 既没有缓存也没有退避；在 sources 里保留 Unconfigured 占位即可。
+        let timed: Vec<NetworkSource> = sources.iter()
+            .filter(|source| source.trigger == SourceTrigger::Timer)
+            .cloned().collect();
         let started = Instant::now();
-        if sources.iter().all(|source| fetch.attempts.get(&source.key).is_some_and(|attempt| attempt.due > started)) {
-            return SourceInput::Multiple(sources.iter().map(|source| (source.key.clone(), fetch.attempts[&source.key].state.clone())).collect());
+        let mut result = if timed.is_empty() {
+            SourceInput::Multiple(BTreeMap::new())
+        } else if timed.iter().all(|source| fetch.attempts.get(&source.key).is_some_and(|attempt| attempt.due > started)) {
+            SourceInput::Multiple(timed.iter().map(|source| (source.key.clone(), fetch.attempts[&source.key].state.clone())).collect())
+        } else {
+            let secrets: BTreeMap<_, _> = self.credential_slots()
+                .map(|(slot, _)| (slot, load_secret(&secret_key(id, slot)))).collect();
+            let protected: Vec<_> = secrets.values().filter_map(|value| value.as_ref().ok()?.as_deref())
+                .filter(|value| validate_secret(value).is_ok()).collect();
+            fetch.read_sources(&timed, Instant::now, interval, &protected, |source, cache| {
+                self.expand_at(&source.url, settings, now)
+                    .and_then(|url| self.read_address(id, url, Some(source), cancelled, cache, || {
+                        secrets[source.credential.as_deref().unwrap_or_default()].as_ref().cloned()
+                            .map_err(|_| io::Error::other("无法读取数据源密钥"))
+                    }))
+            })
+        };
+        if let SourceInput::Multiple(map) = &mut result {
+            for source in sources.iter().filter(|source| source.trigger == SourceTrigger::Action) {
+                map.entry(source.key.clone()).or_insert(SourceInput::Unconfigured);
+            }
         }
-        let secrets: BTreeMap<_, _> = self.credential_slots()
-            .map(|(slot, _)| (slot, load_secret(&secret_key(id, slot)))).collect();
-        let protected: Vec<_> = secrets.values().filter_map(|value| value.as_ref().ok()?.as_deref())
-            .filter(|value| validate_secret(value).is_ok()).collect();
-        fetch.read_sources(sources, Instant::now, interval, &protected, |source, cache| {
-            self.expand_at(&source.url, settings, now)
-                .and_then(|url| self.read_address(id, url, Some(source), cancelled, cache, || {
-                    secrets[source.credential.as_deref().unwrap_or_default()].as_ref().cloned()
-                        .map_err(|_| io::Error::other("无法读取数据源密钥"))
-                }))
-        })
+        result
     }
 
     pub(super) fn cached_sources(&self, fetch: &FetchState) -> Option<SourceInput> {
-        let source = SourceInput::Multiple(self.sources.as_ref()?.iter().map(|source| {
-            let value = fetch.attempts.get(&source.key).map_or(SourceInput::Offline, |attempt| attempt.state.clone());
+        let sources = self.sources.as_ref()?;
+        let timed: Vec<_> = sources.iter().filter(|source| source.trigger == SourceTrigger::Timer).collect();
+        let source = SourceInput::Multiple(sources.iter().map(|source| {
+            let value = if source.trigger == SourceTrigger::Action {
+                SourceInput::Unconfigured
+            } else {
+                fetch.attempts.get(&source.key).map_or(SourceInput::Offline, |attempt| attempt.state.clone())
+            };
             (source.key.clone(), value)
         }).collect());
-        source.ready().then_some(source)
+        // 只有动作来源时也算「已有缓存」：避免每次刷新都占用后台名额去读空来源。
+        (source.ready() || timed.is_empty()).then_some(source)
     }
 
     fn read_address(&self, id: &str, url: Url, source: Option<&NetworkSource>, cancelled: &AtomicBool,
@@ -383,6 +559,154 @@ fn contains_secret(text: &str, secret: &str) -> bool {
     }
     text.contains(secret)
         || text.contains('\\') && serde_json::from_str::<Value>(text).is_ok_and(|value| matches(&value, secret))
+}
+
+fn valid_body_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 40
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn sensitive_setting(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    ["key", "secret", "token", "password", "credential"]
+        .iter()
+        .any(|part| key.contains(part))
+}
+
+fn valid_body_placeholders(text: &str, fields: &[String]) -> bool {
+    let mut rest = text;
+    while let Some(index) = rest.find(['{', '}']) {
+        let (_, tail) = rest.split_at(index);
+        if !tail.starts_with('{') {
+            return false;
+        }
+        let Some(end) = tail.find('}') else {
+            return false;
+        };
+        let key = &tail[1..end];
+        let allowed = if let Some(setting) = key.strip_prefix("settings.") {
+            !setting.is_empty() && !sensitive_setting(setting)
+        } else if let Some(time) = key.strip_prefix("time.") {
+            !time.is_empty()
+        } else if let Some(field) = key.strip_prefix("form.") {
+            fields.iter().any(|allowed| allowed == field)
+        } else {
+            false
+        };
+        if !allowed {
+            return false;
+        }
+        rest = &tail[end + 1..];
+    }
+    true
+}
+
+fn valid_body(value: &Value, fields: &[String], depth: usize) -> bool {
+    if depth > MAX_BODY_DEPTH {
+        return false;
+    }
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => true,
+        Value::String(text) => {
+            text.chars().count() <= MAX_BODY_STRING && valid_body_placeholders(text, fields)
+        }
+        Value::Array(items) => {
+            items.len() <= 64 && items.iter().all(|item| valid_body(item, fields, depth + 1))
+        }
+        Value::Object(map) => {
+            map.len() <= 64
+                && map.iter().all(|(key, item)| {
+                    valid_body_key(key) && valid_body(item, fields, depth + 1)
+                })
+        }
+    }
+}
+
+/// 先展开成 Value，再一次性序列化，让引号、换行和反斜杠由 serde_json 统一转义。
+fn expand_body(
+    template: &Value,
+    settings: &Values,
+    form: &Values,
+    now: chrono::DateTime<chrono::Utc>,
+) -> io::Result<String> {
+    let value = expand_body_value(template, settings, form, now, 0)?;
+    let text = serde_json::to_string(&value).map_err(|_| io::Error::other("无法构建请求体"))?;
+    if text.len() > BODY_LIMIT {
+        return Err(io::Error::other("请求体过大"));
+    }
+    Ok(text)
+}
+
+fn expand_body_value(
+    template: &Value,
+    settings: &Values,
+    form: &Values,
+    now: chrono::DateTime<chrono::Utc>,
+    depth: usize,
+) -> io::Result<Value> {
+    if depth > MAX_BODY_DEPTH {
+        return Err(io::Error::other("请求体模板过深"));
+    }
+    match template {
+        Value::String(text) => Ok(Value::String(expand_body_string(text, settings, form, now)?)),
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(expand_body_value(item, settings, form, now, depth + 1)?);
+            }
+            Ok(Value::Array(out))
+        }
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (key, item) in map {
+                out.insert(key.clone(), expand_body_value(item, settings, form, now, depth + 1)?);
+            }
+            Ok(Value::Object(out))
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+fn expand_body_string(
+    text: &str,
+    settings: &Values,
+    form: &Values,
+    now: chrono::DateTime<chrono::Utc>,
+) -> io::Result<String> {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(index) = rest.find(['{', '}']) {
+        let (literal, tail) = rest.split_at(index);
+        out.push_str(literal);
+        if !tail.starts_with('{') {
+            return Err(io::Error::other("请求体模板占位符无效"));
+        }
+        let Some(end) = tail.find('}') else {
+            return Err(io::Error::other("请求体模板占位符无效"));
+        };
+        let key = &tail[1..end];
+        let value = if let Some(setting) = key.strip_prefix("settings.") {
+            settings.get(setting).cloned().unwrap_or_default()
+        } else if let Some(time) = key.strip_prefix("time.") {
+            super::source_request::time_value(time, now).unwrap_or_default()
+        } else if let Some(field) = key.strip_prefix("form.") {
+            let value = form.get(field).cloned().unwrap_or_default();
+            if value.len() > FIELD_LIMIT {
+                return Err(io::Error::other("输入内容过长"));
+            }
+            value
+        } else {
+            return Err(io::Error::other("请求体模板占位符无效"));
+        };
+        if out.len() + value.len() > BODY_LIMIT {
+            return Err(io::Error::other("请求体模板展开后过长"));
+        }
+        out.push_str(&value);
+        rest = &tail[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 fn valid_key(key: &str) -> bool {
@@ -1398,5 +1722,145 @@ mod tests {
         assert_eq!(cache.token("key-a", at(150), || issue("token-2")).unwrap(), "token-2");
         assert_eq!(cache.token("key-b", at(151), || issue("token-for-other-key")).unwrap(), "token-for-other-key");
         assert_eq!(ExchangeCache::default().token("key-b", at(151), || issue("token-for-other-plugin")).unwrap(), "token-for-other-plugin");
+    }
+
+    fn post_fixture() -> Value {
+        serde_json::json!({
+            "hosts": ["api.example.com"],
+            "sources": [{
+                "key": "translate",
+                "url": "https://api.example.com/v1/chat/completions",
+                "method": "POST",
+                "trigger": "action",
+                "onAction": "translate",
+                "fields": ["text"],
+                "body": {
+                    "model": "{settings.model}",
+                    "stream": false,
+                    "messages": [
+                        {"role": "user", "content": "翻成 {settings.target}：{form.text}"}
+                    ]
+                }
+            }]
+        })
+    }
+
+    fn parse_network(value: Value) -> Network {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn with_source_field(field: &str, value: Value) -> Value {
+        let mut fixture = post_fixture();
+        fixture["sources"][0][field] = value;
+        fixture
+    }
+
+    #[test]
+    fn action_post_sources_validate_only_with_body_action_and_safe_placeholders() {
+        let network = parse_network(post_fixture());
+        assert!(network.valid(&Values::new()));
+        assert!(network.has_action_source());
+        let source = network.action_source("translate").unwrap();
+        assert_eq!(source.key, "translate");
+        assert!(network.action_source("other").is_none());
+
+        let invalid_sources = [
+            with_source_field("method", serde_json::json!("GET")),
+            with_source_field("trigger", serde_json::json!("timer")),
+            with_source_field("onAction", serde_json::json!("Bad Id")),
+            with_source_field("fields", serde_json::json!([])),
+            with_source_field("fields", serde_json::json!(["Bad Key"])),
+            with_source_field("fields", serde_json::json!(["a", "b", "c", "d", "e", "f", "g", "h", "i"])),
+            with_source_field("body", serde_json::json!({"x": "{settings.apikey}"})),
+            with_source_field("body", serde_json::json!({"x": "{storage.text}"})),
+            with_source_field("body", serde_json::json!({"x": "{input.text}"})),
+            with_source_field("body", serde_json::json!({"x": "{form.other}"})),
+            with_source_field("body", serde_json::json!({"x": "{settings.}"})),
+            with_source_field("body", serde_json::json!({"x": "未闭合 {"})),
+            with_source_field("body", serde_json::json!({"x": "多余 }"})),
+            with_source_field("body", serde_json::json!({"a.b": "x"})),
+        ];
+        for fixture in invalid_sources {
+            assert!(!parse_network(fixture).valid(&Values::new()));
+        }
+        let mut no_body = post_fixture();
+        no_body["sources"][0].as_object_mut().unwrap().remove("body");
+        assert!(!parse_network(no_body).valid(&Values::new()));
+    }
+
+    #[test]
+    fn legacy_get_sources_reject_action_fields() {
+        let mut fixture = post_fixture();
+        fixture["sources"][0]["method"] = serde_json::json!("GET");
+        fixture["sources"][0]["trigger"] = serde_json::json!("timer");
+        fixture["sources"][0]["body"] = serde_json::json!({"x": "1"});
+        assert!(!serde_json::from_value::<Network>(fixture.clone()).unwrap().valid(&Values::new()));
+        fixture["sources"][0].as_object_mut().unwrap().remove("body");
+        fixture["sources"][0].as_object_mut().unwrap().remove("onAction");
+        fixture["sources"][0].as_object_mut().unwrap().remove("fields");
+        assert!(serde_json::from_value::<Network>(fixture).unwrap().valid(&Values::new()));
+    }
+
+    #[test]
+    fn body_templates_are_expanded_as_json_not_concatenated() {
+        let now = chrono::DateTime::parse_from_rfc3339("2024-03-01T01:02:03+03:00").unwrap().to_utc();
+        let settings = Values::from([
+            ("model".into(), "demo-model".into()),
+            ("target".into(), "英语".into()),
+        ]);
+        let form = Values::from([("text".into(), "他说 \"你好\"\n换行\\反斜杠".into())]);
+        let template = serde_json::json!({
+            "model": "{settings.model}",
+            "time": "{time.nowIso}",
+            "messages": [{"content": "翻成 {settings.target}：{form.text}"}]
+        });
+        let body = expand_body(&template, &settings, &form, now).unwrap();
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["model"], "demo-model");
+        assert_eq!(parsed["time"], "2024-02-29T22:02:03Z");
+        assert_eq!(parsed["messages"][0]["content"], "翻成 英语：他说 \"你好\"\n换行\\反斜杠");
+
+        let oversize = serde_json::json!({"x": "{form.text}"});
+        let mut big = Values::new();
+        big.insert("text".into(), "x".repeat(FIELD_LIMIT + 1));
+        assert!(expand_body(&oversize, &settings, &big, now).is_err());
+    }
+
+    #[test]
+    fn action_sources_skip_timed_reads_and_never_touch_fetch_attempts() {
+        let network: Network = serde_json::from_value(post_fixture()).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let interval = Duration::from_secs(60);
+        let mut fetch = FetchState::default();
+        let input = network.read_sources("demo.translate", &Values::new(), &cancelled, &mut fetch, interval);
+        let SourceInput::Multiple(map) = input else { panic!() };
+        assert!(matches!(map["translate"], SourceInput::Unconfigured));
+        assert!(fetch.attempts.is_empty(), "一次性来源不得进入定时缓存");
+        let cached = network.cached_sources(&fetch).expect("只有动作来源也应视为已缓存");
+        let SourceInput::Multiple(map) = cached else { panic!() };
+        assert!(matches!(map["translate"], SourceInput::Unconfigured));
+    }
+
+    #[test]
+    fn action_sources_reject_exchange_credentials() {
+        let mut fixture = post_fixture();
+        fixture["sources"][0]["credential"] = serde_json::json!("llm");
+        fixture["credentials"] = serde_json::json!([{
+            "id": "llm",
+            "label": "大模型密钥",
+            "header": "Authorization",
+            "prefix": "Bearer "
+        }]);
+        assert!(parse_network(fixture.clone()).valid(&Values::new()));
+        fixture["credentials"][0]["exchange"] = serde_json::json!({
+            "url": "https://api.example.com/token",
+            "method": "POST",
+            "body": {"$raw": "secret"},
+            "token_path": "access_token",
+            "expires_in_path": "expires_in"
+        });
+        let network = parse_network(fixture);
+        let source = network.action_source("translate").unwrap();
+        assert!(!network.valid_request(source), "一次性请求不得使用依赖定时缓存的令牌换取凭据");
     }
 }

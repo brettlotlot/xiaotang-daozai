@@ -845,8 +845,18 @@ pub(super) fn test_project(path: &Path, mock_path: Option<&Path>) -> Result<Stri
     let today = clock.date_naive().to_string();
     let mut lines = Vec::new();
     let started = Instant::now();
+    // mock.json 提供 action 时跑一次按钮动作，用 sources 模拟一次性 POST 的响应。
+    let call = match &mock.action {
+        Some(action) => super::interactions::Call::Action {
+            id: action.id.clone(),
+            form: action.form.clone(),
+            entry: None,
+        },
+        None => super::interactions::Call::Refresh,
+    };
+    let label = if mock.action.is_some() { "action" } else { "refresh" };
     let run = package.render_input_with(
-        &values, &mock.storage, &today, SourceInput::Unconfigured, super::interactions::Call::Refresh,
+        &values, &mock.storage, &today, SourceInput::Unconfigured, call,
         Some(&mock), &mut lines,
     );
     let elapsed = started.elapsed().as_secs_f64() * 1000.0;
@@ -854,7 +864,7 @@ pub(super) fn test_project(path: &Path, mock_path: Option<&Path>) -> Result<Stri
         format!("\n脚本日志\n{}", lines.join("\n"))
     };
     let (_, raw) = run.map_err(|error| fail(&format!("{error}\n{report}{logs}")))?;
-    Ok(format!("{heading}\nrefresh 用时 {elapsed:.2} ms\n{raw}{logs}"))
+    Ok(format!("{heading}\n{label} 用时 {elapsed:.2} ms\n{raw}{logs}"))
 }
 
 pub(super) fn create_template(

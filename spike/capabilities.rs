@@ -48,6 +48,9 @@ pub(super) const CAPABILITIES: &[Capability] = &[
     Capability { name: "timer", runtime: "js", role: Role::Helper },
     Capability { name: "storage", runtime: "js", role: Role::Helper },
     Capability { name: "action", runtime: "js", role: Role::Helper },
+    // 动作触发的一次性 POST 数据源。复用 sdk-v1.schema.json 已预留的名字，
+    // 由宿主构造请求体并发送请求，脚本仍然只接收响应正文。
+    Capability { name: "network", runtime: "js", role: Role::Helper },
     Capability { name: "browser.open", runtime: "js", role: Role::Helper },
     Capability { name: "event", runtime: "js", role: Role::Helper },
     Capability { name: "notice", runtime: "js", role: Role::Helper },
@@ -140,6 +143,12 @@ pub(super) fn check(runtime: &str, owner: &str, names: &[String]) -> Result<Vec<
     if seen.contains("browser.open") && !seen.contains("action") {
         return Err("打开浏览器链接需要同时声明 action".into());
     }
+    // POST 数据源只能在状态页里由用户点击触发，避免脚本定时把输入悄悄外发或反复计费。
+    if seen.contains("network")
+        && (owner != "status" || !seen.contains("action") || !seen.contains("status.page"))
+    {
+        return Err("network 数据源需要状态页插件同时声明 action 和 status.page".into());
+    }
     if seen.contains("status.canvas") && !seen.contains("status.page") {
         return Err("自绘画布需要同时声明 status.page".into());
     }
@@ -229,5 +238,23 @@ mod tests {
         ] {
             assert!(check(runtime, owner, &names(list)).is_err(), "{owner} {list:?}");
         }
+    }
+
+    #[test]
+    fn network_requires_a_status_page_with_actions() {
+        assert!(check("js", "status", &names(&[
+            "status.page", "action", "network", "settings", "storage", "timer"
+        ])).is_ok());
+        // 缺 action 或缺 status.page 都应被拒绝。
+        for list in [
+            &["status.page", "network"][..],
+            &["action", "network"],
+        ] {
+            assert!(check("js", "status", &names(list)).is_err(), "{list:?}");
+        }
+        // 归属不是状态页时，即使能力齐全也不允许一次性网络请求。
+        assert!(check("js", "tasks", &names(&["card", "status.page", "action", "network"])).is_err());
+        // 已有测试 ("js","tasks",["network","card"]) 仍然必须失败。
+        assert!(check("js", "tasks", &names(&["network", "card"])).is_err());
     }
 }

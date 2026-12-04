@@ -158,8 +158,48 @@
                   {"propertyNames": {"pattern": "-[Vv][Ee][Rr][Ss][Ii][Oo][Nn]$"}},
                   {"propertyNames": {"pattern": "-[Bb][Ee][Tt][Aa]$"}}
                 ]}}
+              },
+              "method": {
+                "type": "string", "enum": ["GET", "POST"], "default": "GET",
+                "description": "默认 GET。POST 必须与 trigger:action 搭配，由用户点击状态页按钮时发送一次。"
+              },
+              "trigger": {
+                "type": "string", "enum": ["timer", "action"], "default": "timer",
+                "description": "默认 timer（宿主定时读取）。action 表示只在用户点击 onAction 指定的按钮时发送一次，不参与定时缓存与退避。"
+              },
+              "onAction": {
+                "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,39}$",
+                "description": "触发该来源的状态页按钮 ID；仅 action 触发来源必填。"
+              },
+              "fields": {
+                "type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": true,
+                "items": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,39}$"},
+                "description": "允许进入请求体模板的表单字段白名单；模板中每个 {form.字段} 都必须列在这里。"
+              },
+              "body": {
+                "$ref": "#/$defs/requestBody",
+                "description": "POST 请求体 JSON 模板。字符串值可引用 {settings.键}、{time.键}、{form.字段}，由宿主展开后一次性序列化。"
               }
             },
+            "allOf": [
+              {
+                "if": {"properties": {"method": {"const": "POST"}}, "required": ["method"]},
+                "then": {
+                  "required": ["body", "trigger", "onAction", "fields"],
+                  "properties": {"trigger": {"const": "action"}}
+                }
+              },
+              {
+                "if": {"properties": {"trigger": {"const": "action"}}, "required": ["trigger"]},
+                "then": {"properties": {"method": {"const": "POST"}}}
+              },
+              {
+                "if": {"not": {"properties": {"method": {"const": "POST"}}, "required": ["method"]}},
+                "then": {"not": {"anyOf": [
+                  {"required": ["body"]}, {"required": ["onAction"]}, {"required": ["fields"]}
+                ]}}
+              }
+            ],
             "required": ["key", "url"],
             "additionalProperties": false
           }
@@ -419,6 +459,23 @@
   ],
   "additionalProperties": false,
   "$defs": {
+    "requestBody": {
+      "type": "object",
+      "maxProperties": 64,
+      "description": "动作触发 POST 的请求体模板。宿主运行时另外强制深度不超过 8、展开后不超过 32 KiB。",
+      "propertyNames": {"pattern": "^[A-Za-z0-9_-]{1,40}$"},
+      "additionalProperties": {"$ref": "#/$defs/requestBodyValue"}
+    },
+    "requestBodyValue": {
+      "anyOf": [
+        {"type": "null"},
+        {"type": "boolean"},
+        {"type": "number"},
+        {"type": "string", "maxLength": 2048},
+        {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/requestBodyValue"}},
+        {"$ref": "#/$defs/requestBody"}
+      ]
+    },
     "statusIslandInteraction": {
       "type": "object",
       "additionalProperties": false,
@@ -1062,6 +1119,27 @@
     }
   },
   "allOf": [
+    {
+      "if": {
+        "properties": {"network": {
+          "required": ["sources"],
+          "properties": {"sources": {"contains": {
+            "properties": {"method": {"const": "POST"}}, "required": ["method"]
+          }}}
+        }},
+        "required": ["network"]
+      },
+      "then": {
+        "properties": {
+          "owner": {"const": "status"},
+          "capabilities": {"allOf": [
+            {"contains": {"const": "network"}},
+            {"contains": {"const": "action"}},
+            {"contains": {"const": "status.page"}}
+          ]}
+        }
+      }
+    },
     {
       "if": {
         "properties": {
