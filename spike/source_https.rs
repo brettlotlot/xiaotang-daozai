@@ -93,6 +93,10 @@ pub(super) struct Network {
         skip_serializing_if = "Option::is_none"
     )]
     pub(super) min_refresh_seconds: Option<u32>,
+    /// 用户自定义地址模式：整串 URL 由设置项提供，允许 http/内网 IP/自定义端口。
+    /// 仅对「仅点击触发的一次性 POST」来源生效；普通声明式来源的白名单逻辑不变。
+    #[serde(default)]
+    pub(super) custom_address: bool,
 }
 
 // body 是 serde_json::Value，只实现 PartialEq（Number 可能是浮点），
@@ -197,7 +201,7 @@ impl Network {
     }
 
     pub(super) fn valid(&self, settings: &Values) -> bool {
-        (1..=4).contains(&self.hosts.len())
+        (if self.custom_address { self.hosts.is_empty() } else { (1..=4).contains(&self.hosts.len()) })
             && self.hosts.iter().enumerate().all(|(i, host)| {
                 valid_host(host)
                     && !self.hosts[..i]
@@ -237,6 +241,9 @@ impl Network {
                             && credential.is_none_or(|config| source.headers.keys().all(|name| !name.eq_ignore_ascii_case(&config.header)))
                             && self.valid_request(source)
                             && self.expand(&source.url, settings).is_ok()
+                            // 整串 URL 模板只在「用户自定义地址 + 仅点击触发」下允许。
+                            && whole_url_setting(&source.url)
+                                .is_none_or(|_| self.custom_address && source.is_action_source())
                     })
             })
     }
@@ -294,12 +301,12 @@ impl Network {
     ) -> io::Result<Option<String>> {
         check_cancelled(cancelled)?;
         let now = chrono::Utc::now();
-        let url = self.expand_at(&source.url, settings, now)?;
-        let template = source.body.as_ref().ok_or_else(|| io::Error::other("请求体模板缺失"))?;
-        let body = expand_body(template, settings, form, now)?;
         let started = Instant::now();
         let deadline = started + TIMEOUT;
         let remaining = request_budget(deadline)?;
+        let url = self.expand_at(&source.url, settings, now)?;
+        let template = source.body.as_ref().ok_or_else(|| io::Error::other("请求体模板缺失"))?;
+        let body = expand_body(template, settings, form, now)?;
         let secret = match self.credential_for(Some(source)) {
             Some(config) => {
                 let key = secret_key(id, source.credential.as_deref().unwrap_or_default());
@@ -311,7 +318,11 @@ impl Network {
             }
             None => None,
         };
-        let agent = https_agent(deadline, false);
+        let agent = if self.custom_address {
+            custom_agent()
+        } else {
+            https_agent(deadline, false)
+        };
         let mut request = match source.method {
             RequestMethod::Get => agent.get(url.as_str()),
             RequestMethod::Post => agent.post(url.as_str()),
@@ -366,7 +377,11 @@ impl Network {
     }
 
     pub(super) fn address(&self, raw: &str) -> io::Result<Url> {
-        allowed_url(raw, &self.hosts).ok_or_else(|| io::Error::other(ADDRESS_ERROR))
+        if self.custom_address {
+            custom_url(raw).ok_or_else(|| io::Error::other("自定义网关地址无效"))
+        } else {
+            allowed_url(raw, &self.hosts).ok_or_else(|| io::Error::other(ADDRESS_ERROR))
+        }
     }
 
     pub(super) fn grant(&self, raw: &str) -> io::Result<SourceGrant> {
@@ -537,6 +552,32 @@ fn https_agent(deadline: Instant, gold: bool) -> ureq::Agent {
         .redirects(0)
         .timeout_connect(TIMEOUT)
         .resolver(move |address: &str| resolve_public(address, deadline, gold))
+        .build()
+}
+
+/// 用户自定义地址：允许 http/https、域名或 IP、任意端口，使用系统默认 DNS。
+/// 不挂 `resolve_public`，否则内网 IP 与非 443 端口会被过滤掉。
+fn custom_url(raw: &str) -> Option<Url> {
+    if raw.len() > 2048 || raw.chars().any(|c| c.is_control() || c == '\\') {
+        return None;
+    }
+    let url = Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.host().is_none()
+    {
+        return None;
+    }
+    Some(url)
+}
+
+fn custom_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .try_proxy_from_env(false)
+        .redirects(0)
+        .timeout_connect(TIMEOUT)
         .build()
 }
 
@@ -715,7 +756,17 @@ fn valid_key(key: &str) -> bool {
         && key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
 }
 
+/// 整串 URL 由设置项提供（形如 `{settings.gateway_url}`）。
+/// 与 path/query 里的占位符不同，这里不做百分号编码：值本身就是完整地址。
+pub(super) fn whole_url_setting(raw: &str) -> Option<&str> {
+    let key = raw.strip_prefix("{settings.")?.strip_suffix('}')?;
+    (valid_key(key) && !sensitive_setting(key)).then_some(key)
+}
+
 fn expand_url(raw: &str, settings: &Values, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+    if let Some(key) = whole_url_setting(raw) {
+        return settings.get(key).cloned();
+    }
     if raw.len() > 2048 {
         return None;
     }
@@ -1862,5 +1913,62 @@ mod tests {
         let network = parse_network(fixture);
         let source = network.action_source("translate").unwrap();
         assert!(!network.valid_request(source), "一次性请求不得使用依赖定时缓存的令牌换取凭据");
+    }
+
+    #[test]
+    fn custom_address_accepts_intranet_http_and_any_port() {
+        assert!(custom_url("http://10.32.28.253:3000/v1/chat/completions").is_some());
+        assert!(custom_url("https://api.example.com/v1/chat/completions").is_some());
+        assert!(custom_url("http://127.0.0.1:8080/").is_some());
+        assert!(custom_url("file:///etc/passwd").is_none());
+        assert!(custom_url("http://user:pass@example.com/").is_none());
+        assert!(custom_url("http://example.com/#frag").is_none());
+    }
+
+    #[test]
+    fn whole_url_setting_only_matches_safe_setting_template() {
+        assert_eq!(whole_url_setting("{settings.gateway_url}"), Some("gateway_url"));
+        assert_eq!(whole_url_setting("{settings.api_key}"), None);
+        assert_eq!(whole_url_setting("https://x.com/{settings.model}"), None);
+        assert_eq!(whole_url_setting("{time.nowIso}"), None);
+    }
+
+    #[test]
+    fn custom_address_network_validates_with_empty_hosts() {
+        let fixture = serde_json::json!({
+            "customAddress": true,
+            "hosts": [],
+            "sources": [{
+                "key": "translate",
+                "url": "{settings.gateway_url}",
+                "method": "POST",
+                "trigger": "action",
+                "onAction": "translate",
+                "fields": ["text"],
+                "body": {"model": "{settings.model}", "messages": [{"content": "{form.text}"}]}
+            }]
+        });
+        let network: Network = serde_json::from_value(fixture).unwrap();
+        let settings = Values::from([
+            ("gateway_url".into(), "http://10.32.28.253:3000/v1/chat/completions".into()),
+            ("model".into(), "demo".into()),
+        ]);
+        assert!(network.valid(&settings), "自定义地址清单应通过校验");
+        let url = network.address("http://10.32.28.253:3000/v1/chat/completions").unwrap();
+        assert_eq!(url.scheme(), "http");
+        assert_eq!(url.port(), Some(3000));
+        let mut rejected = serde_json::json!({
+            "hosts": ["api.example.com"],
+            "sources": [{
+                "key": "translate", "url": "{settings.gateway_url}",
+                "method": "POST", "trigger": "action", "onAction": "translate",
+                "fields": ["text"], "body": {"x": "{form.text}"}
+            }]
+        });
+        assert!(!serde_json::from_value::<Network>(rejected.clone()).unwrap().valid(&settings),
+                "未声明 customAddress 时整串 URL 模板必须被拒绝");
+        rejected["customAddress"] = serde_json::json!(true);
+        assert!(!serde_json::from_value::<Network>(rejected).unwrap().valid(&settings),
+                "customAddress 模式下 hosts 必须为空");
     }
 }

@@ -190,6 +190,8 @@ JS 卡片可用空权限，或申请一个本地只读数据源。材质插件�
 
 **动作触发的 POST 来源（实验）**：需要向大模型 `/chat/completions` 之类接口提交请求体时，来源可声明 `method: "POST"`、`trigger: "action"`、`onAction`（状态页按钮 ID）、`fields`（表单字段白名单）与 `body`（JSON 模板）。清单还须声明 `network`、`action`、`status.page` 能力，`owner` 为 `status`，并保持 `permissions.source.read: "https"`。
 
+**用户自定义地址（实验）**：声明 `network.customAddress: true` 时，`hosts` 必须为空，且动作来源的 `url` 可写成整串模板 `{settings.键}`（如 `{settings.gateway_url}`）。宿主运行时把该设置项的值当作完整 URL，允许 `http` / `https`、域名或 IP、任意端口，并使用系统默认 DNS，不再强制公网 HTTPS 白名单与 443 端口。此模式仅对 `trigger: "action"` 的一次性 POST 来源开放，授权弹窗会明确提示「地址由你在插件设置里填写，可能发送到任意主机（含内网）」。其余安全措施不变：密钥仍由凭据管理器注入且不回显、请求体仍受字段白名单与长度限制、仍禁止定时触发；普通声明式来源的白名单逻辑完全不受影响。
+
 - POST 与 `trigger: "action"` 必须同时出现，**禁止定时 POST**；每次仅由用户点击对应按钮触发一次，不进入定时缓存与退避。
 - `body` 的字符串值可引用 `{settings.键}`、`{time.键}` 和 `{form.字段}`，其中 `{form.*}` 只能引用 `fields` 列出的字段；指向凭据的 `{settings.*key*}` 之类引用会被拒绝。宿主先展开成 JSON 值再一次性序列化，引号、换行和反斜杠由序列化器转义，不做字符串拼接。
 - 请求体（≤ 32 KiB）、深度（≤ 8）、模板字符串（≤ 2048 字符）、表单值（≤ 8 KiB）都有上限；`Content-Type` 由宿主固定，公开请求头白名单不变。

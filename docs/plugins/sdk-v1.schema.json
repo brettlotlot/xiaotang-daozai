@@ -131,8 +131,12 @@
     "network": {
       "type": "object",
       "properties": {
+        "customAddress": {
+          "type": "boolean", "default": false,
+          "description": "用户自定义地址模式（实验）。为 true 时 hosts 必须为空，动作来源的 url 可写成整串 {settings.键} 模板；宿主允许 http/https、域名或 IP、任意端口，并使用系统默认 DNS。"
+        },
         "hosts": {
-          "type": "array", "minItems": 1, "maxItems": 4, "uniqueItems": true,
+          "type": "array", "minItems": 0, "maxItems": 4, "uniqueItems": true,
           "items": {
             "type": "string", "maxLength": 253,
             "pattern": "^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)+[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$"
@@ -146,7 +150,7 @@
             "type": "object",
             "properties": {
               "key": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,39}$"},
-              "url": {"type": "string", "maxLength": 2048, "pattern": "^[Hh][Tt][Tt][Pp][Ss]://"},
+              "url": {"type": "string", "maxLength": 2048, "pattern": "^(?:[Hh][Tt][Tt][Pp][Ss]://|\\{settings\\.[a-z][a-z0-9_-]{0,39}\\}$)", "description": "customAddress 模式下可写成整串 {settings.键} 模板，值即完整 URL。"},
               "credential": {"$ref": "#/$defs/networkCredentialId", "description": "引用 network.credentials 中完全匹配的 ID。使用命名凭据时，省略表示匿名请求。"},
               "headers": {
                 "type": "object", "maxProperties": 2,

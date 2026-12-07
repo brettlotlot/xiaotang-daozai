@@ -92,9 +92,18 @@ impl SourceDialog {
 
 #[cfg(windows)]
 fn source_destination(ui: &mut egui::Ui, source: &source_https::NetworkSource) {
-    let host = url::Url::parse(&source.url).ok().and_then(|url| url.host_str().map(str::to_owned));
-    let target = format!("{} · {}", host.as_deref().unwrap_or(&source.url), source.key);
-    ui.add(egui::Label::new(target).truncate()).on_hover_text(&source.url);
+    if source_https::whole_url_setting(&source.url).is_some() {
+        let target = format!("{} · {}", crate::tr!("用户自定义地址", "User-defined address"), source.key);
+        ui.add(egui::Label::new(target).truncate()).on_hover_text(&source.url);
+        settings_hint(ui, crate::tr!(
+            "地址由你在插件设置里填写，可能发送到任意主机（含内网），请确认可信。",
+            "The address comes from plugin settings and may target any host, including intranet ones."
+        ));
+    } else {
+        let host = url::Url::parse(&source.url).ok().and_then(|url| url.host_str().map(str::to_owned));
+        let target = format!("{} · {}", host.as_deref().unwrap_or(&source.url), source.key);
+        ui.add(egui::Label::new(target).truncate()).on_hover_text(&source.url);
+    }
     for (header, value) in &source.headers {
         let text = format!("{header}: {value}");
         ui.add(egui::Label::new(&text).truncate()).on_hover_text(&text);
