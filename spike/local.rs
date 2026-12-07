@@ -2520,11 +2520,15 @@ impl LocalPlugins {
                     return Ok(Rendered::StatusOffline);
                 }
                 let mut logs = Vec::new();
+                // 动作触发的一次性来源不参与定时读取，定时帧里没有任何 ready 来源。
+                // 不能因此把状态页判为失联，否则卡片会被撤下、动作按钮无法点击。
                 #[cfg(windows)]
                 let status_offline = package.manifest.is_status_page()
                     && !is_action
                     && matches!(&source, SourceInput::Multiple(_))
-                    && !source.ready();
+                    && !source.ready()
+                    && !package.manifest.network.as_ref()
+                        .is_some_and(|network| network.has_action_source());
                 #[cfg(windows)]
                 let codex_input = codex.as_ref().map(serde_json::to_value).transpose().map_err(|error| error.to_string())?;
                 #[cfg(not(windows))]
