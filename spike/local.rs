@@ -1208,11 +1208,12 @@ impl Package {
             }
         }
         let keyboard_event = call.host_event_id(EventName::KeyboardKey).is_some();
-        let is_action = matches!(&call, Call::Action { .. } | Call::Interaction { .. });
-        // 动作触发的一次性来源没有定时就绪状态；请求失败时也要让脚本有机会显示错误，
-        // 不能因为 !source_ready 把整张状态页撤下。
+        // 动作触发的一次性来源没有定时就绪状态：定时刷新帧里 sources 全是 Unconfigured，
+        // source.ready() 恒为 false。若只在 action 帧放行，下面 `if !ready` 会把定时帧的
+        // output.status 清空，状态页永远停在「等待数据」。因此只要声明了动作来源，
+        // 定时帧也视为就绪；请求失败时同样让脚本有机会显示错误。
         #[cfg(windows)]
-        let oneshot_ready = is_action && self.manifest.network.as_ref()
+        let oneshot_ready = self.manifest.network.as_ref()
             .is_some_and(|network| network.has_action_source());
         #[cfg(not(windows))]
         let oneshot_ready = false;
