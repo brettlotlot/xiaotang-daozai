@@ -588,7 +588,7 @@ fn mirror_release(value: &serde_json::Value, current: &str) -> Result<Option<Rel
     let size = value["size"].as_u64().ok_or_else(invalid)?;
     let hash = value["sha256"].as_str().ok_or_else(invalid)?;
     if !valid_package_fields(size, hash) { return Err(invalid()); }
-    if latest <= version(current).ok_or_else(invalid)? { return Ok(None); }
+    if latest <= current_version(current).ok_or_else(invalid)? { return Ok(None); }
     Ok(Some(Release {
         version: tag.into(),
         notes: value["notes"].as_str().unwrap_or("").to_owned(),
@@ -846,6 +846,11 @@ fn version(value: &str) -> Option<[u64; 3]> {
     parts.next().is_none().then_some(numbers)
 }
 
+/// 当前版本允许带预发布/构建后缀（如 0.6.75-fork），比较时只取三段数字。
+fn current_version(value: &str) -> Option<[u64; 3]> {
+    version(value.split(['-', '+']).next()?)
+}
+
 fn parse_release(value: &serde_json::Value, current: &str) -> Result<Option<String>, String> {
     let invalid = || crate::tr!("更新信息格式异常，请稍后重试", "Invalid update data. Try again later.").to_owned();
     if value["draft"].as_bool() != Some(false) || value["prerelease"].as_bool() != Some(false) {
@@ -853,7 +858,7 @@ fn parse_release(value: &serde_json::Value, current: &str) -> Result<Option<Stri
     }
     let tag = value["tag_name"].as_str().ok_or_else(invalid)?;
     let latest = version(tag).ok_or_else(invalid)?;
-    let current = version(current).ok_or_else(invalid)?;
+    let current = current_version(current).ok_or_else(invalid)?;
     Ok((latest > current).then(|| tag.to_owned()))
 }
 
@@ -1133,6 +1138,12 @@ mod tests {
         for tag in ["v0.6.39", "v0.6.9", "v0.5.99"] {
             assert_eq!(parse_release(&release(tag), "0.6.39"), Ok(None));
         }
+    }
+    #[test]
+    fn current_version_accepts_prerelease_suffix() {
+        assert_eq!(parse_release(&release("v0.6.75"), "0.6.75-fork"), Ok(None));
+        assert_eq!(parse_release(&release("v0.6.76"), "0.6.75-fork"), Ok(Some("v0.6.76".into())));
+        assert_eq!(parse_release(&release("v0.6.74"), "0.6.75-fork"), Ok(None));
     }
     #[test]
     fn rejects_invalid_and_unpublished_releases() {

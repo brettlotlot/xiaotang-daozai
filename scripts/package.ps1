@@ -4,6 +4,14 @@ $projectRoot = Split-Path $PSScriptRoot -Parent
 Push-Location $projectRoot
 try {
     $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
+    # Windows 资源与 NSIS 的数值版本必须是四段纯数字；预发布/构建后缀只用于展示与比较。
+    $numericCore = ($version -split '[-+]', 2)[0]
+    $numericParts = @($numericCore.Split('.'))
+    if ($numericParts.Count -gt 4 -or @($numericParts | Where-Object { $_ -notmatch '^\d+$' }).Count -gt 0) {
+        throw "版本号无法转换为四段数值版本：$version"
+    }
+    while ($numericParts.Count -lt 4) { $numericParts += '0' }
+    $numericVersion = $numericParts -join '.'
     # 发布版不嵌入构建机器的用户目录和项目路径：依赖源码路径换成中性前缀，PDB 只记文件名。
     # 用 CARGO_ENCODED_RUSTFLAGS（\x1f 分隔）避免路径里的空格被拆开；它会覆盖 .cargo/config.toml 的 rustflags，所以带上 crt-static。
     $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
@@ -43,7 +51,7 @@ try {
     $adapter = Get-Item -LiteralPath (Join-Path $targetDirectory 'x86_64-pc-windows-msvc\release\daozai-codex-adapter.exe')
     foreach ($program in @($binary, $adapter)) {
         & (Join-Path $PSScriptRoot 'check-runtime.ps1') -Executable $program.FullName
-        if ($program.VersionInfo.FileVersion -ne $version -and $program.VersionInfo.FileVersion -ne "$version.0") { throw "$($program.Name) 的版本不匹配" }
+        if ($program.VersionInfo.FileVersion -ne $version -and $program.VersionInfo.FileVersion -ne "$version.0" -and $program.VersionInfo.FileVersion -ne $numericVersion) { throw "$($program.Name) 的版本不匹配" }
         $bytes = [IO.File]::ReadAllBytes($program.FullName)
         foreach ($encoding in @([Text.Encoding]::UTF8, [Text.Encoding]::Unicode)) {
             $content = $encoding.GetString($bytes).Replace('/', '\')
@@ -74,7 +82,7 @@ try {
     # 免安装包没有开始菜单：附带一个只调用 daozai.exe --collect-diagnostics 的 cmd，岛仔打不开时双击收集。
     Copy-Item -LiteralPath (Join-Path $projectRoot 'installer\收集岛仔诊断.cmd') -Destination $stagingDirectory
     $setup = Join-Path $outputDirectory "Daozai-Setup-v$version-x64.exe"
-    & $NsisCompiler /V2 /WX "/DAPP_VERSION=$version" "/DPROJECT_DIR=$projectRoot" "/DSOURCE_EXE=$($binary.FullName)" "/DOUTPUT_FILE=$setup" (Join-Path $projectRoot 'installer\setup.nsi')
+    & $NsisCompiler /V2 /WX "/DAPP_VERSION=$version" "/DAPP_VERSION_NUMERIC=$numericVersion" "/DPROJECT_DIR=$projectRoot" "/DSOURCE_EXE=$($binary.FullName)" "/DOUTPUT_FILE=$setup" (Join-Path $projectRoot 'installer\setup.nsi')
     if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
     $archive = Join-Path $outputDirectory "$packageName.zip"
     Compress-Archive -LiteralPath $stagingDirectory -DestinationPath $archive
