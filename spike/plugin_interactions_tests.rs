@@ -689,7 +689,7 @@ function refresh() {
         host.draw_status_controls(
             &card, ID,
             crate::plugin_status_ui::StatusBackdrop { palette: None, island: egui::Color32::BLACK },
-            true, false, crate::display_layout::DEFAULT_INTERVAL,
+            true, false, crate::display_layout::DEFAULT_INTERACTION_INTERVAL,
         );
     };
     frame(&ctx, vec![], &mut draw);
