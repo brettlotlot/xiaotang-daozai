@@ -337,6 +337,29 @@ fn invalid_manifest_combinations_and_interaction_fields_are_rejected() -> Result
 }
 
 #[test]
+fn choice_and_readonly_fields_keep_drafts_without_overwriting_script_results() -> Result<()> {
+    let mut status: PluginStatus = serde_json::from_value(json!({
+        "state":"idle","label":"翻译",
+        "fields":[
+            {"key":"target","label":"目标语言","max":80,"kind":"choice",
+             "choices":[{"value":"中文","label":"中文"},{"value":"英语","label":"英语"}],"value":"中文"},
+            {"key":"result","label":"译文","max":200,"multiline":true,"readonly":true,
+             "minRows":3,"value":"旧译文"}
+        ]
+    }))?;
+    assert!(status.valid());
+    let form = Values::from([
+        ("target".into(), "英语".into()),
+        ("result".into(), "新译文".into()),
+    ]);
+    apply_multiline_draft(&mut status, &form);
+    assert_eq!(status.fields[0].value.as_deref(), Some("英语"));
+    assert_eq!(status.fields[1].value.as_deref(), Some("新译文"));
+    assert_eq!(form["target"], "英语");
+    Ok(())
+}
+
+#[test]
 fn stale_buttons_and_late_results_are_discarded() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut host = fixture.host()?;
@@ -642,6 +665,40 @@ fn status_page_egui_button_submits_masked_form_and_updates_output() -> Result<()
     settle(&mut host);
     assert_eq!(shown(&host), "便签 0 / 8");
     assert_eq!(host.records[ID].storage["items"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn status_page_readonly_result_accepts_selection_but_not_edits() -> Result<()> {
+    use super::super::management_test::{click_at, frame};
+    use crate::paint::Card;
+
+    let fixture = Fixture::new()?;
+    let mut host = fixture.pinned_host(r#"
+function refresh() {
+    return {status:{state:"idle",label:"翻译",fields:[
+        {key:"result",label:"译文",max:200,multiline:true,readonly:true,minRows:3,value:"只读译文"}
+    ]}};
+}
+"#)?;
+    let current = revision(&host);
+    let ctx = egui::Context::default();
+    crate::theme::load_fonts(&ctx);
+    let mut draw = |ui: &mut egui::Ui| {
+        let card = Card::new(ui, egui::Pos2::ZERO, ui.max_rect());
+        host.draw_status_controls(
+            &card, ID,
+            crate::plugin_status_ui::StatusBackdrop { palette: None, island: egui::Color32::BLACK },
+            true, false, crate::display_layout::DEFAULT_INTERVAL,
+        );
+    };
+    frame(&ctx, vec![], &mut draw);
+    let id = egui::Id::new(("plugin-field", ID, current, "result", true)).with("value");
+    let pos = ctx.read_response(id).unwrap().rect.center();
+    click_at(&ctx, pos, &mut draw);
+    frame(&ctx, vec![egui::Event::Text("篡改".into())], &mut draw);
+    assert_eq!(host.interactions.forms[ID]["result"], "只读译文");
+    assert!(!host.interactions.has_call(ID));
     Ok(())
 }
 

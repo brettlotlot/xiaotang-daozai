@@ -125,6 +125,21 @@ impl StatusInteraction {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum StatusFieldKind {
+    #[default]
+    Text,
+    Choice,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StatusChoice {
+    pub value: String,
+    pub label: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StatusField {
@@ -134,6 +149,41 @@ pub(crate) struct StatusField {
     pub max: usize,
     #[serde(default)]
     pub multiline: bool,
+    #[serde(default)]
+    pub kind: StatusFieldKind,
+    #[serde(default)]
+    pub choices: Vec<StatusChoice>,
+    #[serde(default)]
+    pub readonly: bool,
+    #[serde(rename = "minRows", default = "default_min_rows")]
+    pub min_rows: usize,
+}
+
+fn default_min_rows() -> usize {
+    1
+}
+
+impl StatusField {
+    pub(crate) fn valid(&self) -> bool {
+        valid_control_id(&self.key)
+            && valid_text(&self.label, 28)
+            && (1..=200).contains(&self.max)
+            && (1..=6).contains(&self.min_rows)
+            && (!self.readonly || self.multiline)
+            && self.value.as_deref().is_none_or(|value| self.accepts(value))
+            && match self.kind {
+                StatusFieldKind::Text => self.choices.is_empty(),
+                StatusFieldKind::Choice => {
+                    !self.multiline
+                        && (1..=12).contains(&self.choices.len())
+                        && self.choices.iter().enumerate().all(|(index, choice)| {
+                            valid_text(&choice.value, 80)
+                                && valid_text(&choice.label, 28)
+                                && self.choices[..index].iter().all(|old| old.value != choice.value)
+                        })
+                }
+            }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -375,10 +425,7 @@ impl PluginStatus {
             })
             && self.fields.len() <= 3
             && self.fields.iter().enumerate().all(|(index, field)| {
-                valid_control_id(&field.key)
-                    && valid_text(&field.label, 28)
-                    && (1..=200).contains(&field.max)
-                    && field.value.as_deref().is_none_or(|value| field.accepts(value))
+                field.valid()
                     && self.fields[..index].iter().all(|other| other.key != field.key)
             })
             && self.series.as_ref().is_none_or(|series| {
@@ -431,6 +478,9 @@ fn valid_host_action(open: Option<&str>, copy: Option<&str>) -> bool {
 
 impl StatusField {
     pub(crate) fn accepts(&self, value: &str) -> bool {
+        if self.kind == StatusFieldKind::Choice {
+            return self.choices.iter().any(|choice| choice.value == value);
+        }
         value.chars().count() <= self.max && value.chars().all(|ch| self.accepts_char(ch))
     }
 
@@ -465,7 +515,7 @@ fn valid_timestamp(timestamp: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     #[test]
     fn plugin_status_accepts_bounded_fields_and_honors_expiry() {
@@ -561,6 +611,62 @@ mod tests {
         status.tags.pop();
         status.tags[0] = "标签标签标签标签超".into();
         assert!(!status.valid());
+    }
+
+    #[test]
+    fn status_fields_keep_legacy_defaults_and_validate_choice_capabilities() {
+        let legacy: StatusField = serde_json::from_value(json!({
+            "key":"text","label":"原文","max":200,"multiline":true
+        })).unwrap();
+        assert!(legacy.valid());
+        assert_eq!(legacy.kind, StatusFieldKind::Text);
+        assert_eq!(legacy.min_rows, 1);
+        assert!(!legacy.readonly && legacy.choices.is_empty());
+
+        // choices 元素缺少 label 时反序列化本身就会失败，属于「宿主拒收」，
+        // 因此这里返回 Option：None 与 valid()==false 都算拒收，避免 unwrap 恐慌。
+        let choice = |value: Value| -> Option<PluginStatus> {
+            serde_json::from_value::<PluginStatus>(json!({
+                "state":"idle","label":"翻译",
+                "fields":[{"key":"target","label":"目标语言","max":80,
+                           "kind":"choice","choices":value,"value":"中文"}]
+            })).ok()
+        };
+        assert!(choice(json!([{"value":"中文","label":"中文"},
+                              {"value":"English","label":"英语"}]))
+            .is_some_and(|status| status.valid()));
+        for choices in [
+            json!([]),
+            json!([{"value":"中文","label":"中文"},{"value":"中文","label":"中文"}]),
+            json!([{"value":"","label":"中文"}]),
+            json!([{"value":"中文","label":""}]),
+            json!([{"value":"中文"}]),
+            json!([{"value":"a","label":"A"},{"value":"b","label":"B"},{"value":"c","label":"C"},
+                   {"value":"d","label":"D"},{"value":"e","label":"E"},{"value":"f","label":"F"},
+                   {"value":"g","label":"G"},{"value":"h","label":"H"},{"value":"i","label":"I"},
+                   {"value":"j","label":"J"},{"value":"k","label":"K"},{"value":"l","label":"L"},
+                   {"value":"m","label":"M"}]),
+        ] {
+            assert!(!choice(choices).is_some_and(|status| status.valid()));
+        }
+        let mut invalid = choice(json!([{"value":"中文","label":"中文"}])).unwrap();
+        invalid.fields[0].value = Some("English".into());
+        assert!(!invalid.valid());
+
+        let readonly: StatusField = serde_json::from_value(json!({
+            "key":"result","label":"译文","max":200,"multiline":true,
+            "readonly":true,"minRows":3,"value":"第一行\n第二行"
+        })).unwrap();
+        assert!(readonly.valid());
+        let mut invalid = readonly.clone();
+        invalid.min_rows = 7;
+        assert!(!invalid.valid());
+        invalid = readonly.clone();
+        invalid.multiline = false;
+        assert!(!invalid.valid());
+        invalid = readonly;
+        invalid.kind = StatusFieldKind::Choice;
+        assert!(!invalid.valid());
     }
 
     #[test]

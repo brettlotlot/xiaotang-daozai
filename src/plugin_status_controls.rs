@@ -4,7 +4,7 @@ use eframe::egui;
 
 use crate::{
     paint::{self, Card, H},
-    plugin_status::{CanvasField, PluginStatus, StatusAction, StatusField, StatusItem, StatusLayout},
+    plugin_status::{CanvasField, PluginStatus, StatusAction, StatusField, StatusFieldKind, StatusItem, StatusLayout},
     theme::{self, size, W},
 };
 
@@ -15,7 +15,7 @@ const MULTILINE_ROW_HEIGHT: f32 = 15.0;
 pub(crate) const DEFAULT_FORM_HEIGHT: f32 = FIELD_HEIGHT * MAX_FIELDS as f32 + ACTION_HEIGHT;
 
 fn field_extra_height(field: &StatusField, text: &str) -> f32 {
-    if !field.multiline {
+    if !field.multiline || field.kind == StatusFieldKind::Choice {
         return 0.0;
     }
     // 状态页字段使用固定内容宽度，中文占两个半角字符的宽度。
@@ -23,7 +23,7 @@ fn field_extra_height(field: &StatusField, text: &str) -> f32 {
         line.chars().map(|ch| if ch.is_ascii() { 1usize } else { 2 }).sum::<usize>()
             .div_ceil(36).max(1)
     }).sum();
-    (rows.clamp(1, 6) - 1) as f32 * MULTILINE_ROW_HEIGHT
+    (rows.clamp(field.min_rows, 6) - 1) as f32 * MULTILINE_ROW_HEIGHT
 }
 
 pub(crate) fn extra_fields_height(status: &PluginStatus) -> f32 {
@@ -261,11 +261,37 @@ impl<'a> Interaction<'a> {
             self.response.form_scroll_areas.push(clip);
         }
         ui.multiply_opacity(c.painter.opacity());
+        if field.kind == StatusFieldKind::Choice {
+            let current = self.form.get(&field.key).cloned().unwrap_or_default();
+            let selected = field.choices.iter().find(|choice| choice.value == current);
+            let mut selected_value = None;
+            let response = egui::ComboBox::from_id_salt(id.with("choice"))
+                .selected_text(selected.map_or("", |choice| choice.label.as_str()))
+                .width(rect.width())
+                .show_ui(&mut ui, |ui| {
+                    for choice in &field.choices {
+                        ui.selectable_value(&mut selected_value, Some(choice.value.clone()), &choice.label);
+                    }
+                }).response;
+            if c.live && self.enabled {
+                if let Some(value) = selected_value {
+                    self.form.insert(field.key.clone(), value);
+                }
+            }
+            self.response.gained_focus |= response.gained_focus();
+            self.response.focused |= c.live && self.enabled && response.has_focus();
+            return FieldEntry { response, submitted: false };
+        }
+
         let value = self.form.entry(field.key.clone()).or_default();
         let input_id = id.with("value");
-        let submitted = field.multiline && c.live && self.enabled
+        let submitted = field.multiline && !field.readonly && c.live && self.enabled
             && ui.memory(|memory| memory.has_focus(input_id))
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::Enter));
+        // 必须在把 value 可变借用交给 TextEdit 之前完成备份：TextEdit<'t> 持有
+        // &'t mut dyn TextBuffer，直到 ui.add(input) 才释放；若在其后 clone 会触发
+        // E0502（不可变借用与仍存活的可变借用冲突）。
+        let readonly_value = field.readonly.then(|| value.clone());
         let mut input = if field.multiline {
             egui::TextEdit::multiline(value)
         } else {
@@ -275,9 +301,11 @@ impl<'a> Interaction<'a> {
             .font(c.font(size::BODY, W::Regular))
             .text_color(theme::WHITE)
             .desired_width(rect.width())
-            .desired_rows(1)
+            .desired_rows(field.min_rows)
             .char_limit(field.max)
-            .interactive(c.live && self.enabled);
+            // 只读文本仍允许聚焦、选择和滚动；修改只发生在临时编辑缓冲，
+            // 渲染结束时立即恢复，不会写入表单或提交给脚本。
+            .interactive(c.live && (self.enabled || field.readonly));
         if let Some(anchor) = anchor {
             input = input.frame(false).margin(egui::Margin::symmetric((6.0 * c.s).round() as i8, 0));
             if let Some(hint) = &anchor.placeholder {
@@ -291,14 +319,17 @@ impl<'a> Interaction<'a> {
         } else {
             ui.put(rect, input)
         }.on_hover_text(&field.label);
-        if response.changed() {
+        if response.changed() && !field.readonly {
             value.retain(|ch| field.accepts_char(ch));
             if field.multiline {
                 ui.ctx().request_repaint();
             }
         }
+        if let Some(readonly_value) = readonly_value {
+            *value = readonly_value;
+        }
         self.response.gained_focus |= response.gained_focus();
-        self.response.focused |= c.live && self.enabled && response.has_focus();
+        self.response.focused |= c.live && (self.enabled || field.readonly) && response.has_focus();
         FieldEntry { response, submitted }
     }
 }
@@ -327,5 +358,21 @@ mod tests {
             "key":"note","label":"便签","max":100
         })).unwrap();
         assert!(!legacy.accepts("旧版\n单行"));
+    }
+
+    #[test]
+    fn multiline_min_rows_and_choice_layout_are_bounded() {
+        let field: StatusField = serde_json::from_value(serde_json::json!({
+            "key":"text","label":"原文","max":200,"multiline":true,"minRows":2
+        })).unwrap();
+        assert_eq!(field_extra_height(&field, ""), MULTILINE_ROW_HEIGHT);
+        assert_eq!(field_extra_height(&field, "单行"), MULTILINE_ROW_HEIGHT);
+        assert_eq!(field_extra_height(&field, "一\n二\n三\n四"), 3.0 * MULTILINE_ROW_HEIGHT);
+        assert_eq!(field_extra_height(&field, &"行\n".repeat(10)), 5.0 * MULTILINE_ROW_HEIGHT);
+        let choice: StatusField = serde_json::from_value(serde_json::json!({
+            "key":"target","label":"目标语言","max":80,"kind":"choice",
+            "choices":[{"value":"中文","label":"中文"}]
+        })).unwrap();
+        assert_eq!(field_extra_height(&choice, "中文"), 0.0);
     }
 }

@@ -1381,6 +1381,26 @@ impl RefreshDeadline {
     }
 }
 
+/// 定时刷新只保留下拉选择的草稿，动作结果仍由脚本输出的新值覆盖整个表单。
+fn retain_form_draft(
+    status: Option<&PluginStatus>,
+    is_action: bool,
+    forms: &mut BTreeMap<String, Values>,
+    id: &str,
+) {
+    let choice_keys: Vec<&str> = status.map_or_else(Vec::new, |status| {
+        status.fields.iter()
+            .filter(|field| !field.choices.is_empty())
+            .map(|field| field.key.as_str())
+            .collect()
+    });
+    if is_action || choice_keys.is_empty() {
+        forms.remove(id);
+    } else if let Some(form) = forms.get_mut(id) {
+        form.retain(|key, _| choice_keys.iter().any(|choice| *choice == key.as_str()));
+    }
+}
+
 struct Job {
     cancelled: Arc<AtomicBool>,
     reading_source: bool,
@@ -2270,7 +2290,7 @@ impl LocalPlugins {
                     let _ = notice;
                     // 切页前受理的动作和事件照常生效，页面由新入口的刷新绘制。
                     if stale_view { continue; }
-                    self.interactions.forms.remove(&id);
+                    retain_form_draft(status.as_ref(), job.is_action, &mut self.interactions.forms, &id);
                     self.errors.remove(&id);
                     let Some(manifest) = self
                         .records

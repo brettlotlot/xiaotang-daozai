@@ -1355,3 +1355,35 @@ fn mail_view_is_code_free_scoped_and_follows_activation() -> Result<()> {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn refresh_keeps_only_choice_drafts_and_actions_clear_the_whole_form() -> Result<()> {
+    let status: PluginStatus = serde_json::from_value(json!({
+        "state":"idle","label":"翻译","fields":[
+            {"key":"text","label":"原文","max":200,"multiline":true},
+            {"key":"target","label":"目标语言","max":80,"kind":"choice",
+             "choices":[{"value":"英语","label":"英语"},{"value":"日语","label":"日语"}],
+             "value":"英语"}
+        ]
+    }))?;
+    let id = "example.choice";
+    let draft = || Values::from([
+        ("text".into(), "未提交原文".into()),
+        ("target".into(), "日语".into()),
+    ]);
+    let mut forms = BTreeMap::from([(id.to_owned(), draft())]);
+    retain_form_draft(Some(&status), false, &mut forms, id);
+    assert_eq!(forms[id], Values::from([("target".into(), "日语".into())]));
+
+    let mut forms = BTreeMap::from([(id.to_owned(), draft())]);
+    retain_form_draft(Some(&status), true, &mut forms, id);
+    assert!(!forms.contains_key(id), "动作帧必须让脚本新值覆盖旧草稿");
+
+    let legacy: PluginStatus = serde_json::from_value(json!({
+        "state":"idle","label":"旧插件","fields":[{"key":"text","label":"原文","max":200}]
+    }))?;
+    let mut forms = BTreeMap::from([(id.to_owned(), draft())]);
+    retain_form_draft(Some(&legacy), false, &mut forms, id);
+    assert!(!forms.contains_key(id), "无 choice 字段时保持原来的清空行为");
+    Ok(())
+}

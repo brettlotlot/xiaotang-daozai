@@ -594,7 +594,9 @@ function refresh({settings}) {
 
 在清单中同时声明 `action` 和 `status.page`。`status.actions` 最多 3 个按钮，每个按钮填写 `{id, label}`，标签 1 至 6 字。`status.fields` 最多 3 个输入框，每个填写 `{key, label, value?, max, multiline?}`，标签 1 至 28 字，`max` 为 1 至 200 的整数，`value` 是可选初始值。每组的 ID 或键须唯一，由小写英文字母开头，最多 40 个字符，可用小写英文字母、数字、下划线和连字符。自定义布局用 `actions`、`fields` 选择控件位置，默认布局将控件放在读数下方。
 
-状态页字段默认单行。`multiline: true` 允许 Enter 换行，最多显示 6 行，超出可滚动。Ctrl+Enter 触发第一个交由脚本处理的 `status.actions` 按钮，表单会保留换行。
+状态页字段默认单行。`multiline: true` 允许 Enter 换行，最多显示 6 行，超出可滚动。`minRows` 可指定多行框的起始行数（1 至 6，默认 1）；内容超过起始行数时继续自动长高，仍以 6 行为上限。Ctrl+Enter 触发第一个交由脚本处理的 `status.actions` 按钮，表单会保留换行。
+
+字段可声明 `kind: "choice"` 和 `choices: [{value, label}]` 使用原生下拉框，最多 12 项；`value` 必填、唯一且不超过 80 字，`label` 不超过 28 字，当前值必须与某一项的值完全相同。下拉选择在刷新后保留，动作表单收到的是 `value` 而非 `label`，因此可直接用于请求体占位符 `{form.字段名}`。`kind` 缺省为 `"text"`，文本字段不能声明 `choices`。多行字段可声明 `readonly: true` 显示只读结果，仍可聚焦、选中和滚动，但不会写入动作表单的编辑值。`readonly` 仅适用于多行文本。
 
 列表最多 8 项，每项可写 `{label, detail?, state?, action?, open?, copy?}`。`action` 是脚本动作 ID。按钮与列表项都可加 `open` 或 `copy`，二者只能选一个。`open` 打开清单 `network.hosts` 声明的 HTTPS 域名下的链接。`copy` 将最多 2000 字写入剪贴板。当行既有脚本动作又有复制内容时，点正文由脚本处理，点行尾「复制」由宿主处理。
 

@@ -38,7 +38,9 @@ fn draw_island_prompt<R>(card: &Card, id: &str, contents: impl FnOnce(&mut egui:
 }
 
 fn apply_multiline_draft(status: &mut PluginStatus, form: &Values) {
-    for field in status.fields.iter_mut().filter(|field| field.multiline) {
+    for field in status.fields.iter_mut().filter(|field| {
+        field.multiline || matches!(field.kind, crate::plugin_status::StatusFieldKind::Choice)
+    }) {
         if let Some(value) = form.get(&field.key) {
             field.value = Some(value.clone());
         }
@@ -665,6 +667,15 @@ impl LocalPlugins {
                         .map(|field| (field.key.clone(), field.value.clone().unwrap_or_default()))
                         .collect()
                 });
+            // 定时刷新后 retain_form_draft 只留下 choice 草稿，条目仍在则
+            // or_insert_with 不会重新播种。这里把非 choice 字段缺少的键用本次脚本
+            // 输出补齐，否则 Interaction::field() 的 entry().or_default() 会把
+            // 原文/结果显示成空白；只补缺失键，不覆盖用户正在输入的草稿。
+            for field in &status.fields {
+                if field.choices.is_empty() && !form.contains_key(&field.key) {
+                    form.insert(field.key.clone(), field.value.clone().unwrap_or_default());
+                }
+            }
             apply_multiline_draft(&mut status, form);
             let mut interaction = Interaction::new(id, revision, form, enabled);
             plugin_status_ui::draw_interactive_status_page(
