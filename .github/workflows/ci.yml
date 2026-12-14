@@ -2,6 +2,8 @@ name: Windows 检查
 on:
   push:
   pull_request:
+  # 允许在 Actions 页面手动选择分支触发，不必再推空提交。
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
