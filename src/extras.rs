@@ -1026,6 +1026,11 @@ mod tests {
             assert_eq!(matches.len(), 1, "页面 {tab} 必须且只能属于一个分组");
             assert_eq!(matches[0].0, *expected);
         }
+        assert_eq!(settings_tab_title(SETTINGS_TAB_TIME_ISLAND), "时光岛");
+        assert_eq!(settings_tab_module(SETTINGS_TAB_TIME_ISLAND), Some(crate::app::TIME_ISLAND_PAGE));
+        let egui::ImageSource::Bytes{bytes,..}=settings_page_icon(crate::app::TIME_ISLAND_PAGE) else {panic!()};
+        let image=egui_extras::image::load_svg_bytes(&bytes).unwrap();
+        assert!(image.pixels.iter().any(|p|p.a()>0));
     }
 
     #[test]
@@ -1586,6 +1591,7 @@ fn settings_page_icon(page:usize)->egui::ImageSource<'static>{
         CALENDAR_PAGE=>("calendar",include_bytes!("../assets/settings-icons/system/calendar.svg")),
         PERFORMANCE_PAGE=>("performance",include_bytes!("../assets/settings-icons/system/performance.svg")),
         BLUETOOTH_PAGE=>("wireless",include_bytes!("../assets/device-icons/bluetooth-linear.svg")),
+        TIME_ISLAND_PAGE=>("time-island",include_bytes!("../assets/settings-icons/system/time-island.svg")),
         _=>("weather",include_bytes!("../assets/settings-icons/system/weather.svg")),
     };
     egui::ImageSource::Bytes{uri:format!("bytes://settings-header-{name}.svg").into(),bytes:bytes.into()}
@@ -1599,7 +1605,7 @@ fn paint_wireless_settings_icon(ui:&egui::Ui,rect:egui::Rect,icon:egui::ImageSou
 /// 设置分页对应的功能模块（页面序号）；通用、外观、位置、消息提醒、关于、页面管理不属于任何模块。
 pub(crate) fn settings_tab_module(tab:usize)->Option<usize>{
     use crate::app::*;
-    match tab {1=>Some(MUSIC_PAGE),2=>Some(FOCUS_PAGE),3=>Some(WATER_PAGE),4=>Some(TODO_PAGE),5=>Some(SHELF_PAGE),7=>Some(MAIL_PAGE),8=>Some(CALENDAR_PAGE),11=>Some(QUOTA_PAGE),12=>Some(WEATHER_PAGE),15=>Some(PERFORMANCE_PAGE),SETTINGS_TAB_WIRELESS=>Some(BLUETOOTH_PAGE),_=>None}
+    match tab {1=>Some(MUSIC_PAGE),2=>Some(FOCUS_PAGE),3=>Some(WATER_PAGE),4=>Some(TODO_PAGE),5=>Some(SHELF_PAGE),7=>Some(MAIL_PAGE),8=>Some(CALENDAR_PAGE),11=>Some(QUOTA_PAGE),12=>Some(WEATHER_PAGE),15=>Some(PERFORMANCE_PAGE),SETTINGS_TAB_WIRELESS=>Some(BLUETOOTH_PAGE),SETTINGS_TAB_TIME_ISLAND=>Some(TIME_ISLAND_PAGE),_=>None}
 }
 
 pub(crate) fn settings_label(ui:&mut egui::Ui,text:&str){
@@ -1922,10 +1928,11 @@ pub(crate) const SETTINGS_TAB_WIRELESS: usize = 16;
 pub(crate) const SETTINGS_TAB_PLUGINS: usize = 17;
 #[cfg(feature="sdk-js")]
 pub(crate) const SETTINGS_TAB_PLUGIN_DETAIL: usize = 18;
+pub(crate) const SETTINGS_TAB_TIME_ISLAND: usize = 19;
 /// 侧栏：一项就是一页，不再有页内子标签。专注与健康（2、3）、待办与置物（4、5）各合成一页；
 /// 插件和关于固定在左下角，上方一条细线和功能页分开。
 /// 第四列是这一项之前的分组标题。
-fn settings_groups()->[(&'static str,usize,usize,&'static str);15 + cfg!(feature="sdk-js") as usize] {
+fn settings_groups()->[(&'static str,usize,usize,&'static str);16 + cfg!(feature="sdk-js") as usize] {
     [
         (crate::tr!("通用", "General"),0,0,crate::tr!("岛仔", "Daozai")),
         (crate::tr!("外观", "Appearance"),SETTINGS_TAB_APPEARANCE,SETTINGS_TAB_APPEARANCE,""),
@@ -1939,6 +1946,7 @@ fn settings_groups()->[(&'static str,usize,usize,&'static str);15 + cfg!(feature
         (crate::tr!("日程", "Calendar"),8,8,""),
         (crate::tr!("AI 额度", "AI Usage"),11,11,""),
         (crate::tr!("天气", "Weather"),12,12,""),
+        (crate::tr!("时光岛", "Time Isle"),SETTINGS_TAB_TIME_ISLAND,SETTINGS_TAB_TIME_ISLAND,""),
         (crate::tr!("系统性能", "Performance"),15,15,""),
         (crate::tr!("无线设备", "Wireless Devices"),SETTINGS_TAB_WIRELESS,SETTINGS_TAB_WIRELESS,""),
         #[cfg(feature="sdk-js")]
@@ -2070,6 +2078,7 @@ impl App {
             6=>egui::include_image!("../assets/settings-icons/system/notifications.svg"),
             15=>egui::include_image!("../assets/settings-icons/system/performance.svg"),
             12=>egui::include_image!("../assets/settings-icons/system/weather.svg"),
+            SETTINGS_TAB_TIME_ISLAND=>egui::include_image!("../assets/settings-icons/system/time-island.svg"),
             7=>egui::include_image!("../assets/settings-icons/system/mail.svg"),
             8=>egui::include_image!("../assets/settings-icons/system/calendar.svg"),
             SETTINGS_TAB_APPEARANCE=>egui::include_image!("../assets/settings-icons/system/appearance.svg"),
@@ -2396,6 +2405,47 @@ impl App {
                         ui.add_space(4.0);
                         ui.add_enabled_ui(on,|ui|self.weather_settings(ui));
                     }
+                    SETTINGS_TAB_TIME_ISLAND=>{
+                        use crate::app::{TIME_ISLAND_PAGE, WEATHER_PAGE, CALENDAR_PAGE, TODO_PAGE, PAGE_SETTINGS_TABS};
+                        let on=self.settings_feature_header(ui,TIME_ISLAND_PAGE,crate::tr!("拖动时间轴，查看天气与安排", "Drag through forecasts and plans"),|_,_|{});
+                        settings_label(ui,crate::tr!("关联功能", "Connected features"));
+                        ui.add_enabled_ui(on,|ui|settings_card(ui,|ui|{
+                            for (page,description) in [
+                                (WEATHER_PAGE,crate::tr!("显示逐小时预报，关闭后仍有昼夜风景", "Show hourly forecasts. Day and night scenery stays visible when off.")),
+                                (CALENDAR_PAGE,crate::tr!("查看未来 24 小时的日程，含全天安排", "See events in the next 24 hours, including all-day events")),
+                                (TODO_PAGE,crate::tr!("查看未完成的待办，含未设提醒的事项", "See unfinished tasks, including those without reminders")),
+                            ] {
+                                if page!=WEATHER_PAGE {settings_separator(ui);}
+                                ui.horizontal(|ui|{
+                                    let text_width=ui.available_width()-140.0;
+                                    setting_row_text(ui,self.navigation_page_name(page),description,text_width);
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                                        if ui.button(crate::tr!("设置 ›", "Settings ›")).clicked(){self.settings_tab=PAGE_SETTINGS_TABS[page];}
+                                        settings_state_chip(ui,self.module_on(page));
+                                    });
+                                });
+                            }
+                            settings_hint(ui,crate::tr!("有多项安排时，点击岛上的日程或待办可展开列表。", "When several plans are available, click the event or task to see the list."));
+                            settings_separator(ui);
+                            let mut shortcut=self.settings.time_island_shortcut;
+                            let hidden=crate::tr!("隐藏", "Hide");
+                            let selected=match shortcut {
+                                Some(page) if !self.module_on(page)=>crate::tr!("{}（已关闭）", "{} (Off)";self.navigation_page_name(page)),
+                                Some(page)=>self.navigation_page_name(page).to_owned(),
+                                None=>hidden.to_owned(),
+                            };
+                            settings_control_row(ui,crate::tr!("快捷入口", "Shortcut"),SETTINGS_LABEL_W,|ui|{
+                                egui::ComboBox::from_id_salt("time-island-shortcut").width(170.0).selected_text(selected).show_ui(ui,|ui|{
+                                    ui.selectable_value(&mut shortcut,None,hidden);
+                                    for page in self.shortcut_pages() {
+                                        ui.selectable_value(&mut shortcut,Some(page),self.navigation_page_name(page));
+                                    }
+                                }).response
+                            });
+                            self.settings.time_island_shortcut=shortcut;
+                            settings_hint(ui,crate::tr!("选择时光岛底部的快捷入口。所选页面关闭后，入口自动隐藏。", "Choose a shortcut for the bottom of Time Isle. It hides when the selected page is off."));
+                        }));
+                    }
                     11=>{
                         let on=self.settings_feature_header(ui,crate::app::QUOTA_PAGE,crate::tr!("每 3 分钟自动更新剩余额度", "Refresh remaining usage every 3 minutes"),|_,_|{});
                         ui.add_space(4.0);
@@ -2440,7 +2490,7 @@ impl App {
                             if self.plugins.page_shortcut_settings(ui,&mut self.settings.show_page_shortcuts,&mut self.settings.hide_page_arrows) {
                                 ui.separator();
                             }
-                            let descriptions=[crate::tr!("播放控制与同步歌词", "Playback controls and synced lyrics"),crate::tr!("番茄钟与休息计时", "Pomodoro and break timers"),crate::tr!("喝水与久坐提醒", "Hydration and stand-up alerts"),crate::tr!("临时收纳文件位置", "Temporarily hold files"),crate::tr!("任务清单与到期提醒", "Task lists and due alerts"),crate::tr!("邮件摘要与验证码", "Mail summaries and verification codes"),crate::tr!("Agent 剩余额度和账号切换", "Remaining AI usage and account switching"),crate::tr!("月历、邮件邀请与工作日程", "Calendar, email invitations, and work events"),crate::tr!("当地天气与七日预报", "Local weather and a seven-day forecast"),crate::tr!("处理器、显卡、内存、网络与磁盘", "CPU, GPU, memory, network, and disk"),crate::tr!("蓝牙设备连接状态与多来源电量", "Bluetooth connection status and battery levels")];
+                            let descriptions:[&str;crate::app::PAGE_NAMES.len()]=[crate::tr!("播放控制与同步歌词", "Playback controls and synced lyrics"),crate::tr!("番茄钟与休息计时", "Pomodoro and break timers"),crate::tr!("喝水与久坐提醒", "Hydration and stand-up alerts"),crate::tr!("临时收纳文件位置", "Temporarily hold files"),crate::tr!("任务清单与到期提醒", "Task lists and due alerts"),crate::tr!("邮件摘要与验证码", "Mail summaries and verification codes"),crate::tr!("Agent 剩余额度和账号切换", "Remaining AI usage and account switching"),crate::tr!("月历、邮件邀请与工作日程", "Calendar, email invitations, and work events"),crate::tr!("当地天气与七日预报", "Local weather and a seven-day forecast"),crate::tr!("处理器、显卡、内存、网络与磁盘", "CPU, GPU, memory, network, and disk"),crate::tr!("蓝牙设备连接状态与多来源电量", "Bluetooth connection status and battery levels"),crate::tr!("拖动时间轴，查看天气与安排", "Drag through forecasts and plans")];
                             settings_hint(ui,crate::tr!("拖动左侧手柄调整岛上顺序。关闭后暂停后台运行，保留已有数据。选择「关闭并隐藏」可从设置左栏收起入口，合并入口需隐藏组内所有功能。", "Drag the handles to reorder pages. Turning a feature off pauses it and keeps its data. To hide a group from the sidebar, hide all its features."));
                             use crate::model::OrderedPage;
                             #[derive(Clone)]
