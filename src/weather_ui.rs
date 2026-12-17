@@ -903,8 +903,8 @@ impl App {
 
     /// 常驻胶囊的天气徽标：小图标 + 温度；点击进入天气页。
     pub(crate) fn draw_pill_weather(&mut self, c: &Card, x: f32, layout: &crate::bar_layout::Layout) {
-        let Some(snapshot) = self.weather_pill().cloned() else { return };
-        self.paint_pill_weather(c, x, layout, &snapshot);
+        let Some(snapshot) = self.weather_pill() else { return };
+        self.paint_pill_weather(c, x, layout, snapshot);
         let width = layout.widths[crate::bar_layout::WEATHER];
         let tip = crate::tr!("{} · {}\n更新于 {} · {}", "{} · {}\nUpdated {} · {}"; snapshot.place, snapshot.description(), weather::clock(snapshot.at),self.weather_source.displayed.name());
         // 用 bar_tooltip：常驻胶囊上的提示不能用 on_hover_text，悬浮层会盖住指针、抢走点击。
@@ -953,8 +953,7 @@ impl App {
         if self.weather.solar_open {self.weather.picker_open=false;return;}
         // 地点行「📍 地名 ▾」是城市切换入口：在内容点击区之后注册，优先于「轻点切换日照」；
         // 面板最后注册，命中优先级最高。
-        let snapshot=self.weather.snapshot.clone();
-        let (x,y,w,h)=self.weather_place_trigger(c,snapshot.as_ref());
+        let (x,y,w,h)=self.weather_place_trigger(c,self.weather.snapshot.as_ref());
         let place=c.hit(x,y,w,h,"weather-place").on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::tr!("切换城市", "Switch city"));
         let (hover,_)=c.hover_t(&place);
         if hover>0.0 {c.fill(x,y,w,h,h/2.0,Color32::from_white_alpha((hover*14.0) as u8));}
@@ -999,8 +998,7 @@ impl App {
         let footer=WEATHER_H-4.0;
         let source=self.weather_source.displayed;
         let source_w=self.weather_credit(c,footer,self.weather.hourly_open && !self.weather.solar_open,cmds);
-
-        let Some(snapshot) = self.weather.snapshot.clone() else {
+        let Some(snapshot) = self.weather.snapshot.as_ref() else {
             let (title, detail) = if loading {
                 (crate::tr!("正在获取当地天气…", "Fetching local weather…"), crate::tr!("首次定位需要几秒钟", "Finding your location may take a few seconds").to_string())
             } else if let Some(error) = &self.weather.error {
@@ -1069,11 +1067,11 @@ impl App {
         // 两个视图交叉淡入，同时轻微缩放，切换有景深感。
         if mix<1.0 {
             let forecast=c.faded((1.0-mix).powi(2)).scaled(209.5,128.0,1.0-0.04*mix).ghost();
-            paint_forecast(&forecast,&snapshot,t,lift,press,self.weather.hourly_open.then(||weather_now(env)));
+            paint_forecast(&forecast,snapshot,t,lift,press,self.weather.hourly_open.then(||weather_now(env)));
         }
         if mix>0.0 {
             let solar=c.faded(mix.powi(2)).scaled(209.5,128.0,0.96+0.04*mix).ghost();
-            paint_sun_times(&solar,&snapshot,weather_now(env),t,if self.weather.solar_open{slide}else{1.0});
+            paint_sun_times(&solar,snapshot,weather_now(env),t,if self.weather.solar_open{slide}else{1.0});
         }
         if let Some((x,y,at))=self.weather.tap {
             let k=(env.t-at) as f32/TAP_FX;

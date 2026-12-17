@@ -46,16 +46,16 @@ pub struct Observation {
     pub input: Option<crate::input::State>,
     #[cfg(feature="sdk-js")]
     pub plugin_input_state: crate::input::PluginInputState,
-    pub fullscreen: Option<crate::display_layout::Bounds>,
 }
 
 /// 跨进程输入法查询和 COM 状态采样留在后台，只在状态改变时唤醒界面。
 pub fn observe(ctx:eframe::egui::Context,initial:Snapshot,input:Option<crate::input::State>)->Receiver<Observation> {
     let(tx,rx)=mpsc::sync_channel(1);
     std::thread::Builder::new().name("daozai-system".into()).spawn(move||{
-        let mut current=Observation{system:initial,input,fullscreen:None,
+        let mut current=Observation{system:initial,input,
             #[cfg(feature="sdk-js")] plugin_input_state:Default::default()};
         let mut delivered=None;
+        let mut last_fullscreen = None;
         #[cfg(feature="sdk-js")]
         let mut previous_input=None;
         let mut sampled=crate::poll_clock::PollClock::default();
@@ -66,8 +66,13 @@ pub fn observe(ctx:eframe::egui::Context,initial:Snapshot,input:Option<crate::in
             if changed || crate::input::switch_recent() || input_at.ready(std::time::Duration::from_secs(1)){
                 current.input=crate::input::State::read();input_at=crate::poll_clock::PollClock::now();
             }
+            let activity = fullscreen(false);
+            if activity != last_fullscreen {
+                last_fullscreen = activity;
+                ctx.request_repaint();
+            }
             if sampled.ready(std::time::Duration::from_millis(500)){
-                current.system=Snapshot::read();current.fullscreen=fullscreen();sampled=crate::poll_clock::PollClock::now();
+                current.system=Snapshot::read();sampled=crate::poll_clock::PollClock::now();
             }
             #[cfg(feature="sdk-js")]
             {
@@ -338,38 +343,96 @@ unsafe fn is_shell_surface(hwnd:HWND)->bool {
         .any(|name|class[..len].iter().copied().eq(name.encode_utf16()))
 }
 
-pub fn fullscreen() -> Option<crate::display_layout::Bounds> {
-    use std::sync::Mutex;
-    // 上一次判定为全屏的窗口：前台切到它的附属窗口时沿用（见 `keeps_fullscreen`）。
-    static LAST: Mutex<Option<Foreground>> = Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        let now = (!hwnd.0.is_null()).then(|| foreground_info(hwnd));
-        if let Some(info) = now {
-            // 岛仔自己的窗口（设置窗口等）不算全屏，也不沿用。
-            if info.pid == windows::Win32::System::Threading::GetCurrentProcessId() {
-                *last = None;
-                return None;
-            }
-            if is_shell_surface(hwnd) {
-                *last = None;
-                return None;
-            }
-            if let Some(bounds) = covering_monitor(hwnd) {
-                *last = Some(info);
-                return Some(bounds);
-            }
-        }
-        if let Some(previous) = *last {
-            let bounds = covering_monitor(HWND(previous.hwnd as *mut _));
-            if keeps_fullscreen(previous, bounds.is_some(), now) {
-                return bounds;
-            }
-        }
-        *last = None;
-        None
+// 无边框游戏通常和全屏视频一样铺满显示器，只在窗口或进程有游戏特征时认作游戏。
+fn game_window_hint(class: &str, exe: &str) -> Option<bool> {
+    let exe = exe.to_ascii_lowercase();
+    if is_browser_process(&exe) || matches!(exe.as_str(), "vlc.exe" | "mpv.exe" | "potplayermini64.exe"
+        | "powerpnt.exe" | "unrealeditor.exe" | "ue4editor.exe" | "unity.exe") {
+        return Some(false);
     }
+    let game = matches!(class, "UnrealWindow" | "UnityWndClass" | "Valve001")
+        || exe.ends_with("-win64-shipping.exe") || exe.ends_with("-win32-shipping.exe")
+        || matches!(exe.as_str(), "deltaforceclient.exe" | "deltaforce.exe" | "cs2.exe");
+    game.then_some(true)
+}
+
+struct FullscreenWindow {
+    foreground: Foreground,
+    game_hint: Option<bool>,
+    exclusive: Option<(Instant, bool)>,
+}
+
+impl FullscreenWindow {
+    unsafe fn new(hwnd: HWND, foreground: Foreground) -> Self {
+        let mut class = [0u16; 128];
+        let len = GetClassNameW(hwnd, &mut class).max(0) as usize;
+        let path = process_image_path(foreground.pid);
+        let exe = path.as_deref().and_then(|p| std::path::Path::new(p).file_name())
+            .and_then(|name| name.to_str()).unwrap_or_default();
+        Self { foreground, game_hint: game_window_hint(&String::from_utf16_lossy(&class[..len]), exe), exclusive: None }
+    }
+
+    fn is_game(&mut self) -> bool {
+        use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
+        if let Some(game) = self.game_hint { return game; }
+        if let Some((at, game)) = self.exclusive {
+            if at.elapsed() < Duration::from_millis(500) { return game; }
+        }
+        let game = unsafe { SHQueryUserNotificationState() }.is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN);
+        self.exclusive = Some((Instant::now(), game));
+        game
+    }
+
+    fn last_game_state(&self) -> bool {
+        self.game_hint.or(self.exclusive.map(|(_, game)| game)).unwrap_or(false)
+    }
+}
+
+// 后台负责在窗口原地切换全屏时唤醒界面，前台切换事件可立即刷新同一份采样。
+pub fn fullscreen(foreground_changed: bool) -> Option<crate::display_layout::Fullscreen> {
+    use std::sync::Mutex;
+    struct Tracker {
+        last: Option<FullscreenWindow>,
+        sample: Option<(Instant, Option<crate::display_layout::Fullscreen>)>,
+    }
+    static TRACKER: Mutex<Tracker> = Mutex::new(Tracker { last: None, sample: None });
+    let mut tracker = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+    if !foreground_changed {
+        if let Some((at, activity)) = tracker.sample {
+            if at.elapsed() < Duration::from_millis(90) { return activity; }
+        }
+    }
+    let activity = unsafe { fullscreen_for_window(GetForegroundWindow(), &mut tracker.last) };
+    tracker.sample = Some((Instant::now(), activity));
+    activity
+}
+
+unsafe fn fullscreen_for_window(hwnd: HWND, last: &mut Option<FullscreenWindow>) -> Option<crate::display_layout::Fullscreen> {
+    use crate::display_layout::Fullscreen;
+    let now = (!hwnd.0.is_null()).then(|| foreground_info(hwnd));
+    if now.is_some_and(|info| info.pid == GetCurrentProcessId() || is_shell_surface(hwnd)) {
+        *last = None;
+        return None;
+    }
+    // 附属窗口取得焦点时，沿用主窗口前台时的游戏判定，包括占满屏幕的浮层。
+    if let Some(previous) = last.as_ref() {
+        let owner = previous.foreground;
+        if now != Some(owner) {
+            let monitor = covering_monitor(HWND(owner.hwnd as *mut _));
+            if keeps_fullscreen(owner, monitor.is_some(), now) {
+                return monitor.map(|monitor| Fullscreen { monitor, game: previous.last_game_state() });
+            }
+        }
+    }
+    if let Some(info) = now {
+        if let Some(monitor) = covering_monitor(hwnd) {
+            if last.as_ref().is_some_and(|w| w.foreground != info) { *last = None; }
+            let window = last.get_or_insert_with(|| FullscreenWindow::new(hwnd, info));
+            return Some(Fullscreen { monitor, game: window.is_game() });
+        }
+    }
+    *last = None;
+    None
 }
 
 #[cfg(test)]
@@ -377,6 +440,17 @@ mod fullscreen_follow_tests {
     use super::*;
 
     const MAX: Foreground = Foreground { hwnd: 100, pid: 7, root_owner: 100, app_window: true };
+
+    #[test]
+    fn fullscreen_game_hints_distinguish_borderless_games_from_video_and_editors() {
+        assert_eq!(game_window_hint("UnrealWindow", ""), Some(true));
+        assert_eq!(game_window_hint("UnityWndClass", "Example.exe"), Some(true));
+        assert_eq!(game_window_hint("CustomWindow", "DeltaForceClient-Win64-Shipping.exe"), Some(true));
+        assert_eq!(game_window_hint("UnrealWindow", "UnrealEditor.exe"), Some(false));
+        assert_eq!(game_window_hint("Chrome_WidgetWin_1", "msedge.exe"), Some(false));
+        assert_eq!(game_window_hint("QtWindow", "vlc.exe"), Some(false));
+        assert_eq!(game_window_hint("CustomWindow", "Viewer.exe"), None);
+    }
 
     #[test]
     fn maximized_browser_and_borderless_fullscreen_at_the_same_bounds_are_distinct() {
@@ -657,50 +731,62 @@ impl Drop for NotificationSubscription<'_> {
     fn drop(&mut self) { let _ = self.0.RemoveNotificationChanged(self.1); }
 }
 
-// 事件合并后再取快照，兜底补读静默更新及事件通道未报告的通知。
-const NOTIFICATION_RECONCILE: Duration = Duration::from_secs(20);
-const NOTIFICATION_POLL_FALLBACK: Duration = Duration::from_secs(5);
-const NOTIFICATION_BATCH: Duration = Duration::from_millis(200);
-const NOTIFICATION_MIN_GAP: Duration = Duration::from_millis(750);
+#[path = "notification_cadence.rs"]
+mod notification_cadence;
+use notification_cadence::{Backoff, RefreshWindow, LOG_RETRY, SNAPSHOT_RETRY};
+
 const NOTIFICATION_ACCOUNT_SAMPLE: Duration = Duration::from_secs(1);
+
+// Opt-in tracing for Windows I/O comparisons; never record notification contents or identities.
+fn trace_notification_failure(stage: &str, error: &windows::core::Error, retry_at: Option<Instant>) {
+    if std::env::var_os("DAOZAI_NOTIFICATION_TRACE").as_deref() != Some(std::ffi::OsStr::new("1")) { return; }
+    let retry_ms = retry_at.map(|at| at.saturating_duration_since(Instant::now()).as_millis());
+    crate::resources::append_log(
+        &crate::model::config_dir().join("diagnostics"), "notification-wake",
+        &format!("{stage}: HRESULT=0x{:08X} retry_ms={retry_ms:?}", error.code().0 as u32),
+    );
+}
 
 fn wait_for_notification_refresh(
     stop: &NotificationEvent, change: &NotificationEvent, native: bool,
-    log: &mut Option<NotificationLog>, retry: bool, mut sample_accounts: impl FnMut(),
+    log: &mut Option<NotificationLog>, log_retry: &mut Backoff,
+    retry_at: Option<Instant>, mut sample_accounts: impl FnMut(),
 ) -> Result<bool> {
     use windows::Win32::System::Threading::WaitForMultipleObjects;
 
     let start = Instant::now();
-    let fallback = start + NOTIFICATION_POLL_FALLBACK;
+    let mut refresh = RefreshWindow::new(start, native || log.is_some(), retry_at);
     let mut sample_at = start + NOTIFICATION_ACCOUNT_SAMPLE;
-    let mut deadline = if native || log.is_some() { start + NOTIFICATION_RECONCILE } else { fallback };
-    if retry { deadline = fallback; }
     loop {
         if stop.is_signaled() { return Ok(false); }
         let now = Instant::now();
-        if now >= deadline { return Ok(true); }
+        if now >= refresh.deadline() { return Ok(true); }
         if now >= sample_at {
             // QQ 归属需要连续的账号样本，只枚举进程和窗口，无须读取通知列表。
             sample_accounts();
             sample_at = Instant::now() + NOTIFICATION_ACCOUNT_SAMPLE;
         }
-        let remaining = deadline.min(sample_at).saturating_duration_since(Instant::now());
+        let remaining = refresh.deadline().min(sample_at).saturating_duration_since(Instant::now());
         let mut handles = [stop.handle(), change.handle(), stop.handle()];
-        let count = if let Some(log) = log.as_ref() { handles[2] = log.event(); 3 } else { 2 };
+        let count = if !refresh.listens_for_changes() { 1 }
+            else if let Some(log) = log.as_ref() { handles[2] = log.event(); 3 }
+            else if native { 2 } else { 1 };
         let wait = unsafe { WaitForMultipleObjects(&handles[..count], false, remaining.as_millis().max(1) as u32) };
-        let dirty = match wait {
+        match wait {
             WAIT_OBJECT_0 => return Ok(false),
-            WAIT_TIMEOUT => continue,
-            wait if wait.0 == WAIT_OBJECT_0.0 + 1 => true,
+            WAIT_TIMEOUT => (),
+            wait if wait.0 == WAIT_OBJECT_0.0 + 1 => refresh.dirty(Instant::now()),
             wait if wait.0 == WAIT_OBJECT_0.0 + 2 => match log.as_ref().unwrap().drain() {
-                Ok(received) => received,
-                Err(_) => { *log = None; deadline = deadline.min(fallback); false }
+                Ok(true) => { *log_retry = LOG_RETRY; refresh.dirty(Instant::now()); },
+                Ok(false) => (),
+                Err(error) => {
+                    *log = None;
+                    let retry_at = log_retry.failed(Instant::now());
+                    trace_notification_failure("log-drain", &error, Some(retry_at));
+                    refresh.source_lost();
+                }
             },
             _ => return Err(windows::core::Error::from_win32()),
-        };
-        if dirty {
-            let ready = (Instant::now() + NOTIFICATION_BATCH).max(start + NOTIFICATION_MIN_GAP);
-            deadline = deadline.min(ready);
         }
     }
 }
@@ -803,8 +889,13 @@ fn connect_inner(ctx:eframe::egui::Context,filter:crate::messenger::Notification
                 let change = change.clone();
                 TypedEventHandler::<UserNotificationListener, UserNotificationChangedEventArgs>::new(move |_, _| { change.signal(); Ok(()) })
             };
-            let subscription = listener.NotificationChanged(&handler).ok().map(|token| NotificationSubscription(&listener, token));
+            let subscription = match listener.NotificationChanged(&handler) {
+                Ok(token) => Some(NotificationSubscription(&listener, token)),
+                Err(error) => { trace_notification_failure("winrt-subscribe", &error, None); None }
+            };
             let mut log = None;
+            let mut log_retry = LOG_RETRY;
+            let mut snapshot_retry = SNAPSHOT_RETRY;
             let channels=crate::messenger::Messenger::ALL.into_iter().filter(|client|client.adapter().capture==crate::messenger::Capture::SystemToast)
                 .filter(|client|filter.allows(client.adapter().notification_id)).map(channel_status).collect::<Vec<_>>().join("\n");
             let mut baseline=baseline;
@@ -813,7 +904,15 @@ fn connect_inner(ctx:eframe::egui::Context,filter:crate::messenger::Notification
             loop {
                 if stopped.is_signaled(){return Ok(());}
                 // 常规桌面安装没有 MSIX 包身份，Windows 可能拒绝注册 WinRT 回调。
-                if subscription.is_none() && log.is_none(){log=NotificationLog::subscribe().ok();}
+                if subscription.is_none() && log.is_none() && log_retry.is_due(Instant::now()) {
+                    match NotificationLog::subscribe() {
+                        Ok(wake) => log = Some(wake),
+                        Err(error) => {
+                            let retry_at = log_retry.failed(Instant::now());
+                            trace_notification_failure("log-subscribe", &error, Some(retry_at));
+                        }
+                    }
+                }
                 let (items,count)=match listener.GetAccessStatus().and_then(|access|{
                     if access!=UserNotificationListenerAccessStatus::Allowed{return Ok(None);}
                     let items=listener.GetNotificationsAsync(NotificationKinds::Toast)?.get()?;let count=items.Size()?;
@@ -824,7 +923,9 @@ fn connect_inner(ctx:eframe::egui::Context,filter:crate::messenger::Notification
                     Err(error)=>{
                         let status=crate::tr!("Windows 通知暂时读取失败：{} · 将自动重试", "Could not read Windows notifications: {} · Retrying automatically";error.code());
                         if status!=last_status{send(Incoming::Status(status.clone()));last_status=status;}
-                        if !wait_for_notification_refresh(&stopped,&change,subscription.is_some(),&mut log,true,||accounts.sample())?{return Ok(());}
+                        let retry_at = snapshot_retry.failed(Instant::now());
+                        trace_notification_failure("snapshot", &error, Some(retry_at));
+                        if !wait_for_notification_refresh(&stopped,&change,subscription.is_some(),&mut log,&mut log_retry,Some(retry_at),||accounts.sample())?{return Ok(());}
                         continue;
                     }
                 };
@@ -867,7 +968,9 @@ fn connect_inner(ctx:eframe::egui::Context,filter:crate::messenger::Notification
                     if !send(Incoming::Status(status.clone())){return Ok(());}
                     last_status=status;
                 }
-                if !wait_for_notification_refresh(&stopped,&change,subscription.is_some(),&mut log,!complete,||accounts.sample())?{return Ok(());}
+                let retry_at = if complete { snapshot_retry = SNAPSHOT_RETRY; None }
+                    else { Some(snapshot_retry.failed(Instant::now())) };
+                if !wait_for_notification_refresh(&stopped,&change,subscription.is_some(),&mut log,&mut log_retry,retry_at,||accounts.sample())?{return Ok(());}
             }
         };
         if let Err(e) = run() {
@@ -888,6 +991,12 @@ pub fn pick_files_for(title:&str,multiple:bool) -> Result<Vec<std::path::PathBuf
     pick_items_for(title,options)
 }
 
+#[cfg(feature = "sdk-js")]
+pub fn pick_plugin_app() -> Result<Option<std::path::PathBuf>> {
+    use windows::Win32::UI::Shell::*;
+    let title = crate::tr!("选择本机应用或快捷方式", "Choose a local app or shortcut");
+    Ok(pick_items_for(title, FOS_FILEMUSTEXIST | FOS_NODEREFERENCELINKS)?.into_iter().next())
+}
 pub fn pick_folder_for(title:&str) -> Result<Option<std::path::PathBuf>> {
     use windows::Win32::UI::Shell::*;
     Ok(pick_items_for(title,FOS_PICKFOLDERS | FOS_PATHMUSTEXIST)?.into_iter().next())
@@ -939,13 +1048,62 @@ fn file_data_object(path: &std::path::Path) -> Result<windows::Win32::System::Co
         result
     }
 }
-/// 原生拖出只允许复制，取消拖放不会改变置物架与原文件。
+fn text_format() -> windows::Win32::System::Com::FORMATETC {
+    use windows::Win32::System::Com::{FORMATETC, DVASPECT_CONTENT, TYMED_HGLOBAL};
+    FORMATETC {
+        cfFormat: windows::Win32::System::Ole::CF_UNICODETEXT.0,
+        dwAspect: DVASPECT_CONTENT.0 as u32,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+        ..Default::default()
+    }
+}
+
+/// 直接交付 Unicode 文本，拖放不会污染系统剪贴板。
+fn text_data_object(text: &str) -> Result<windows::Win32::System::Com::IDataObject> {
+    use windows::Win32::Foundation::{GlobalFree, E_INVALIDARG};
+    use windows::Win32::System::Com::{IDataObject, STGMEDIUM, STGMEDIUM_0};
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GHND};
+    use windows::Win32::UI::Shell::SHCreateDataObject;
+    if text.is_empty() || text.contains('\0') {return Err(E_INVALIDARG.into());}
+    let wide: Vec<u16> = text.replace("\r\n", "\n").replace('\n', "\r\n").encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let data: IDataObject = SHCreateDataObject(None, None, None)?;
+        let mem = GlobalAlloc(GHND, std::mem::size_of_val(wide.as_slice()))?;
+        let ptr = GlobalLock(mem);
+        if ptr.is_null() {
+            let err = windows::core::Error::from_win32();
+            let _ = GlobalFree(mem);
+            return Err(err);
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr.cast(), wide.len());
+        let _ = GlobalUnlock(mem);
+        let format = text_format();
+        let medium = STGMEDIUM {tymed:format.tymed, u:STGMEDIUM_0 {hGlobal:mem}, ..Default::default()};
+        // 交接成功后由数据对象释放内存，失败时仍归本方。
+        if let Err(err) = data.SetData(&format, &medium, true) {
+            let _ = GlobalFree(mem);
+            return Err(err);
+        }
+        Ok(data)
+    }
+}
+
+pub fn drag_text(text: &str) -> Result<()> {
+    drag_copy(|| text_data_object(text))
+}
+
 pub fn drag_file(path: &std::path::Path) -> Result<()> {
+    drag_copy(|| file_data_object(path))
+}
+
+/// 原生拖出只允许复制，取消拖放不会改变置物架与原文件。
+fn drag_copy(create: impl FnOnce() -> Result<windows::Win32::System::Com::IDataObject>) -> Result<()> {
     unsafe {
         use windows::Win32::System::Ole::{OleInitialize, OleUninitialize, DROPEFFECT_COPY};
         use windows::Win32::UI::Shell::SHDoDragDrop;
         let initialized = OleInitialize(None).is_ok();
-        let result = file_data_object(path)
+        let result = create()
             .and_then(|data| SHDoDragDrop(None, &data, None, DROPEFFECT_COPY).map(|_| ()));
         if initialized {
             OleUninitialize();
@@ -956,6 +1114,28 @@ pub fn drag_file(path: &std::path::Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shelf_drag_text_preserves_unicode_and_crlf() {
+        use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+        use windows::Win32::System::Ole::{OleInitialize, OleUninitialize, ReleaseStgMedium};
+        assert!(text_data_object("").is_err());
+        assert!(text_data_object("a\0b").is_err());
+        unsafe {
+            OleInitialize(None).unwrap();
+            let data = text_data_object("岛仔🌦\n一\r\n二").unwrap();
+            let mut storage = data.GetData(&text_format()).unwrap();
+            let mem = storage.u.hGlobal;
+            let ptr = GlobalLock(mem);
+            assert!(!ptr.is_null());
+            let text = windows::core::PCWSTR(ptr.cast()).to_string().unwrap();
+            let _ = GlobalUnlock(mem);
+            ReleaseStgMedium(&mut storage);
+            drop(data);
+            OleUninitialize();
+            assert_eq!(text, "岛仔🌦\r\n一\r\n二");
+        }
+    }
+
     #[test]
     fn notifications_skip_history_but_detect_reused_ids_and_updated_content(){
         let mut baseline=NotificationBaseline{primed:true,..Default::default()};
@@ -1031,7 +1211,8 @@ mod tests {
         let (sender,receiver)=mpsc::channel();let (sampled,samples)=mpsc::channel();
         std::thread::spawn(move || {
             let change=NotificationEvent::new(false).unwrap();
-            let result=wait_for_notification_refresh(&stopped,&change,true,&mut None,false,||{let _=sampled.send(());});
+            let mut log_retry=LOG_RETRY;
+            let result=wait_for_notification_refresh(&stopped,&change,true,&mut None,&mut log_retry,None,||{let _=sampled.send(());});
             sender.send(result.unwrap()).unwrap();
         });
         assert_eq!(samples.recv_timeout(Duration::from_secs(3)),Ok(()));
@@ -1046,9 +1227,13 @@ mod tests {
         change.signal();
         change.signal();
         let started=Instant::now();
-        assert!(wait_for_notification_refresh(&stop,&change,true,&mut None,false,||{}).unwrap());
-        assert!(started.elapsed()>=NOTIFICATION_MIN_GAP);
-        assert!(started.elapsed()<NOTIFICATION_POLL_FALLBACK);
+        let mut window=RefreshWindow::new(started,true,None);
+        let fallback=window.deadline();
+        window.dirty(started);
+        let mut log_retry=LOG_RETRY;
+        assert!(wait_for_notification_refresh(&stop,&change,true,&mut None,&mut log_retry,None,||{}).unwrap());
+        let woke=Instant::now();
+        assert!(woke>=window.deadline() && woke<fallback);
         assert!(!change.is_signaled());
     }
     #[test]
@@ -1171,7 +1356,7 @@ pub(crate) fn avoidance_windows()->std::result::Result<Vec<crate::avoidance::Can
     Ok(items)
 }
 
-fn executable_description(path:&str)->Option<String> {
+pub(crate) fn executable_description(path:&str)->Option<String> {
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW,GetFileVersionInfoW,VerQueryValueW};
     let path:Vec<u16>=path.encode_utf16().chain(Some(0)).collect();

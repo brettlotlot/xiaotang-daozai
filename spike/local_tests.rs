@@ -1,4 +1,130 @@
 use super::*;
+
+#[cfg(windows)]
+#[test]
+fn christmas_desktop_and_island_snow_are_independent() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("daozai-christmas-{}", std::process::id()));
+    let dir = root.join("package");
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join(COVER_FILE), include_bytes!("examples/payday/cover.png"))?;
+    fs::write(dir.join("main.js"), "function refresh() { return {status:{state:'idle',label:'圣诞桌面'}}; }")?;
+    let manifest = json!({
+        "id": CHRISTMAS_PLUGIN, "name": "圣诞桌面", "author": "小唐", "version": "1.2.1",
+        "api": 2, "runtime": "js", "entry": "main.js", "cover": COVER_FILE,
+        "owner": "status", "capabilities": ["status.page", "settings", "appearance.christmas"],
+        "dataVersion": 1, "permissions": {}, "settings": [
+            {"key": "desktop-snow", "label": "桌面落雪", "type": "switch", "default": "true"},
+            {"key": "island-snow", "label": "岛仔积雪", "type": "switch", "default": "false"}
+        ],
+    });
+    let mut invalid = manifest.clone();
+    invalid["id"] = json!("example.snow");
+    assert!(Manifest::decode(&invalid.to_string()).is_err());
+    let path = dir.join("plugin.json");
+    fs::write(&path, manifest.to_string())?;
+    let mut host = LocalPlugins::open(root.join("installed"));
+    host.install(&path)?;
+    assert_eq!(host.christmas_effects(), (false, false));
+    host.enable(CHRISTMAS_PLUGIN, true)?;
+    assert_eq!(host.christmas_effects(), (true, false));
+
+    let mut values = host.installed(CHRISTMAS_PLUGIN)?.values;
+    values.insert("island-snow".into(), "true".into());
+    host.save(CHRISTMAS_PLUGIN, values.clone())?;
+    assert_eq!(host.christmas_effects(), (true, true));
+    values.insert("desktop-snow".into(), "false".into());
+    host.save(CHRISTMAS_PLUGIN, values)?;
+    assert_eq!(host.christmas_effects(), (false, true));
+    host.set_status_page_enabled(CHRISTMAS_PLUGIN, false)?;
+    assert_eq!(host.christmas_effects(), (false, false));
+    host.set_status_page_enabled(CHRISTMAS_PLUGIN, true)?;
+    host.enable(CHRISTMAS_PLUGIN, false)?;
+    assert_eq!(host.christmas_effects(), (false, false));
+    host.enable(CHRISTMAS_PLUGIN, true)?;
+    assert_eq!(host.christmas_effects(), (false, true));
+    host.uninstall(CHRISTMAS_PLUGIN, false)?;
+    assert_eq!(host.christmas_effects(), (false, false));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn selection_event_requires_grant_and_only_reaches_the_active_plugin() -> Result<()> {
+    use plugin_selection::{Shortcut, MAX_AGE};
+
+    let root = std::env::temp_dir().join(format!(
+        "daozai-selection-grant-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos(),
+    ));
+    let installed = root.join("installed");
+    let mut host = LocalPlugins::open(installed.clone());
+    let id = "example.selected";
+    let other = "example.other";
+    for id in [id, other] {
+        let dir = root.join(id);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join(COVER_FILE), include_bytes!("examples/payday/cover.png"))?;
+        fs::write(dir.join("main.js"), r#"
+            function refresh() { return {status: {state: "idle", label: "Selection"}}; }
+            function event(i) {
+                const result = refresh();
+                if (i.event.name === "selection.triggered") result.status.summary = i.event.text;
+                return result;
+            }
+        "#)?;
+        let path = dir.join("plugin.json");
+        let manifest = json!({
+            "id": id, "name": "Selection", "author": "Example", "version": "1.0.0",
+            "api": 1, "runtime": "js", "entry": "main.js", "cover": COVER_FILE,
+            "owner": "status", "capabilities": ["status.page", "event", "selection.read"],
+            "events": ["selection.triggered"], "dataVersion": 1, "permissions": {}, "settings": [],
+        });
+        let mut invalid = manifest.clone();
+        invalid["capabilities"] = json!(["status.page", "event"]);
+        assert!(Manifest::decode(&invalid.to_string()).is_err());
+        fs::write(&path, manifest.to_string())?;
+        host.install(&path)?;
+        host.enable(id, true)?;
+    }
+
+    let text = "selected text";
+    let deliver = |host: &mut LocalPlugins, id: &str, when| {
+        host.deliver_selection(id.to_owned(), when, text.to_owned());
+    };
+    assert_eq!(host.selection_owner(), None);
+    deliver(&mut host, id, Instant::now());
+    assert!(!host.interactions.has_call(id));
+    assert!(!host.queue_host_event(id, EventName::SelectionTriggered, json!({"text": text})));
+    host.set_selection_shortcut(id, Some(Shortcut::CtrlAltT))?;
+    assert!(host.set_selection_shortcut(other, Some(Shortcut::CtrlTab)).is_err());
+    assert_eq!(LocalPlugins::open(installed).selection_owner(), Some((id.into(), Shortcut::CtrlAltT)));
+    deliver(&mut host, other, Instant::now());
+    deliver(&mut host, id, Instant::now() - MAX_AGE);
+    assert!(!host.interactions.has_call(other));
+    assert!(!host.interactions.has_call(id));
+    deliver(&mut host, id, Instant::now());
+    settle(&mut host, "2026-12-04");
+    assert_eq!(host.status_page(id).and_then(|(_, page, _)| page?.summary.as_deref()), Some(text));
+    assert_eq!(host.status_page(other).and_then(|(_, page, _)| page?.summary.as_deref()), None);
+    assert!(!host.interactions.has_call(id));
+
+    deliver(&mut host, id, Instant::now());
+    host.poll_selection(&eframe::egui::Context::default(), false);
+    assert!(!host.interactions.has_call(id));
+    deliver(&mut host, id, Instant::now());
+    host.enable(id, false)?;
+    assert!(!host.interactions.has_call(id));
+    assert_eq!(host.selection_owner(), None);
+    host.enable(id, true)?;
+    deliver(&mut host, id, Instant::now());
+    host.set_selection_shortcut(id, None)?;
+    assert!(!host.interactions.has_call(id));
+    assert_eq!(host.selection_owner(), None);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 fn settle(host: &mut LocalPlugins, today: &str) {
     let end = Instant::now() + Duration::from_secs(5);
     loop {
@@ -531,6 +657,159 @@ mod test_market {
     }
 
     #[test]
+    fn market_file_permission_update_waits_for_consent_and_preserves_data() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let mut host = LocalPlugins::open(fixture.root.join("installed"));
+        fixture.install(&mut host)?;
+        let mut old = host.installed(ID)?;
+        old.enabled = true;
+        let setting = old.package.as_ref().unwrap().manifest.settings[0].key.clone();
+        old.values.insert(setting.clone(), "保留的课程".to_owned());
+        old.storage = json!({"saved": ["existing data"]});
+        host.put(ID, old)?;
+        let previous = fs::read(host.path(ID))?;
+
+        let mut manifest: Value = serde_json::from_slice(&fs::read(&fixture.manifest_path)?)?;
+        manifest["permissions"] = json!({"source.read": "file"});
+        fs::write(&fixture.manifest_path, serde_json::to_vec(&manifest)?)?;
+        fixture.publish("1.2.0", false)?;
+        host.refresh_market_catalog()?;
+
+        host.market_action(false, ID)?;
+        settle_market(&mut host);
+        assert_eq!(host.market_file_update().map(|(_, v)| v), Some("1.2.0"));
+        assert!(host.market_busy());
+        assert_eq!(fs::read(host.path(ID))?, previous);
+        host.resolve_market_file_update(false);
+        assert_eq!(fs::read(host.path(ID))?, previous);
+        assert_eq!(status(&host), MarketStatus::Update);
+
+        host.market_action(false, ID)?;
+        settle_market(&mut host);
+        host.enable(ID, false)?;
+        assert!(host.market_file_update().is_none());
+        host.resolve_market_file_update(true);
+        assert!(!host.records[ID].enabled);
+        assert_eq!(status(&host), MarketStatus::Update);
+        host.enable(ID, true)?;
+
+        host.market_action(false, ID)?;
+        settle_market(&mut host);
+        let catalog = host.market_catalog(false).unwrap();
+        let mut changed = (*catalog).clone();
+        changed.entries[0].sha256 = "0".repeat(64);
+        host.market_catalog = Some(std::sync::Arc::new(changed));
+        host.resolve_market_file_update(true);
+        assert_eq!(status(&host), MarketStatus::Update);
+        assert_eq!(host.records[ID].package.as_ref().unwrap().manifest.version, "1.0.0");
+        host.market_catalog = Some(catalog);
+
+        host.market_action(false, ID)?;
+        settle_market(&mut host);
+        host.resolve_market_file_update(true);
+        assert_eq!(status(&host), MarketStatus::Installed);
+        let restored = LocalPlugins::open(fixture.root.join("installed"));
+        let record = restored.installed(ID)?;
+        assert!(record.enabled);
+        assert_eq!(record.values[&setting], "保留的课程");
+        assert_eq!(record.storage, json!({"saved": ["existing data"]}));
+        assert_eq!(record.source_kind(), Some(SourceKind::File));
+        assert!(record.source_grant().is_none());
+
+        // A new version with unchanged permissions does not ask again.
+        fixture.publish("1.2.1", false)?;
+        host.refresh_market_catalog()?;
+        host.market_action(false, ID)?;
+        settle_market(&mut host);
+        assert!(host.market_file_update().is_none());
+        assert_eq!(status(&host), MarketStatus::Installed);
+
+        // Changing the existing permission to another source kind stays blocked.
+        manifest["permissions"] = json!({"source.read": "loopback"});
+        fs::write(&fixture.manifest_path, serde_json::to_vec(&manifest)?)?;
+        fixture.publish("1.3.0", false)?;
+        host.refresh_market_catalog()?;
+        host.market_action(false, ID)?;
+        settle_market(&mut host);
+        assert!(host.market_file_update().is_none());
+        assert!(host.notice.contains("更新失败"));
+        assert_eq!(host.records[ID].package.as_ref().unwrap().manifest.version, "1.2.1");
+        Ok(())
+    }
+
+    #[test]
+    fn file_source_fallback_renders_without_grant_and_on_read_failure() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let mut manifest: Value = serde_json::from_slice(&fs::read(&fixture.manifest_path)?)?;
+        manifest["owner"] = json!("status");
+        manifest["capabilities"] = json!(["status.page", "settings"]);
+        manifest["permissions"] = json!({"source.read": "file"});
+        fs::write(fixture.manifest_path.with_file_name("main.js"), r#"
+            function refresh(input) {
+                return {status:{state:"idle",label:"Manual course",summary:input.source.status}};
+            }
+        "#)?;
+        let render = |manifest: &Value, source: SourceInput| -> Result<Output> {
+            fs::write(&fixture.manifest_path, manifest.to_string())?;
+            Package::read(&fixture.manifest_path)?.render_input(
+                &Values::default(), &Value::Null, "2026-12-14", source, Call::Refresh,
+            )
+        };
+        assert!(render(&manifest, SourceInput::Unconfigured)?.status.is_none());
+        assert!(render(&manifest, SourceInput::Offline)?.status.is_none());
+
+        manifest["sourceFileOptional"] = json!(true);
+        for (source, expected) in [
+            (SourceInput::Unconfigured, "unconfigured"),
+            (SourceInput::Offline, "offline"),
+            (SourceInput::Ready { text: String::new() }, "ready"),
+        ] {
+            let output = render(&manifest, source)?;
+            assert_eq!(output.status.and_then(|s| s.summary).as_deref(), Some(expected));
+        }
+        let mut host = LocalPlugins::open(fixture.root.join("installed"));
+        host.install(&fixture.manifest_path)?;
+        host.enable(ID, true)?;
+        settle(&mut host, "2026-12-14");
+        assert!(host.installed(ID)?.source_grant().is_none());
+        assert_eq!(
+            host.status_page(ID).and_then(|(_, page, _)| page?.summary.as_deref()),
+            Some("unconfigured"),
+        );
+
+        let selected = fixture.root.join("courses.ics");
+        fs::write(&selected, "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n")?;
+        host.set_source_grant(ID, Some(source_read::grant_file(&selected)?))?;
+        settle(&mut host, "2026-12-14");
+        assert_eq!(
+            host.status_page(ID).and_then(|(_, page, _)| page?.summary.as_deref()),
+            Some("ready"),
+        );
+
+        fs::remove_file(&selected)?;
+        host.next.remove(ID);
+        settle(&mut host, "2026-12-14");
+        assert_eq!(
+            host.status_page(ID).and_then(|(_, page, _)| page?.summary.as_deref()),
+            Some("offline"),
+        );
+
+        host.set_source_grant(ID, None)?;
+        settle(&mut host, "2026-12-14");
+        assert!(host.installed(ID)?.source_grant().is_none());
+        assert_eq!(
+            host.status_page(ID).and_then(|(_, page, _)| page?.summary.as_deref()),
+            Some("unconfigured"),
+        );
+
+        manifest["permissions"] = json!({"source.read": "loopback"});
+        assert!(Manifest::decode(&manifest.to_string()).is_err());
+        manifest["permissions"] = json!({});
+        assert!(Manifest::decode(&manifest.to_string()).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn official_market_updates_from_its_mirror_and_keeps_verified_state_on_failure() -> Result<()> {
         use base64::{engine::general_purpose::STANDARD, Engine};
         use std::{
@@ -875,11 +1154,11 @@ fn deadline_work_never_blocks_frames_or_starts_twice() -> Result<()> {
     host.enable(id, true)?;
     let start = Instant::now();
     host.tick(true, true, "2026-11-19");
-    let worker = host.jobs[id].result.thread().id();
+    let worker = host.jobs[id].worker.thread().id();
     assert_ne!(worker, std::thread::current().id());
     for _ in 0..10 {
         host.tick(true, true, "2026-11-19");
-        assert_eq!(host.jobs[id].result.thread().id(), worker);
+        assert_eq!(host.jobs[id].worker.thread().id(), worker);
     }
     assert!(
         start.elapsed() < Duration::from_millis(25),
@@ -1358,6 +1637,8 @@ fn mail_view_is_code_free_scoped_and_follows_activation() -> Result<()> {
 
 #[test]
 fn refresh_keeps_only_choice_drafts_and_actions_clear_the_whole_form() -> Result<()> {
+    use super::interactions::{FormDraft, InteractionState};
+
     let status: PluginStatus = serde_json::from_value(json!({
         "state":"idle","label":"翻译","fields":[
             {"key":"text","label":"原文","max":200,"multiline":true},
@@ -1367,23 +1648,52 @@ fn refresh_keeps_only_choice_drafts_and_actions_clear_the_whole_form() -> Result
         ]
     }))?;
     let id = "example.choice";
-    let draft = || Values::from([
+    let draft = || FormDraft { revision: 1, values: Values::from([
+        ("text".into(), "未提交原文".into()),
+        ("target".into(), "日语".into()),
+    ]) };
+
+    // 后台定时刷新：没有 submitted，草稿原样保留（绘制阶段负责用脚本新值
+    // 补齐非 choice 字段，因此译文等字段不会因刷新而空白）。
+    let mut interactions = InteractionState::default();
+    interactions.forms.insert(id.to_owned(), draft());
+    interactions.update_form(id, None, Some(&status), true, None);
+    assert_eq!(interactions.forms[id].values, draft().values);
+
+    // 动作提交：脚本读到了原文并产出新译文，原文草稿被清掉；
+    // 目标语言是持续偏好，choice 草稿必须留下。
+    let reads = std::collections::BTreeSet::from(["text".to_owned()]);
+    let sent = Values::from([
         ("text".into(), "未提交原文".into()),
         ("target".into(), "日语".into()),
     ]);
-    let mut forms = BTreeMap::from([(id.to_owned(), draft())]);
-    retain_form_draft(Some(&status), false, &mut forms, id);
-    assert_eq!(forms[id], Values::from([("target".into(), "日语".into())]));
+    let mut interactions = InteractionState::default();
+    interactions.forms.insert(id.to_owned(), draft());
+    interactions.update_form(id, Some(&status), Some(&status), false, Some((&sent, &reads)));
+    assert!(!interactions.forms[id].values.contains_key("text"), "脚本已读取并提交的原文应清空");
+    assert_eq!(interactions.forms[id].values["target"], "日语", "动作帧也要保留用户选择的语言");
 
-    let mut forms = BTreeMap::from([(id.to_owned(), draft())]);
-    retain_form_draft(Some(&status), true, &mut forms, id);
-    assert!(!forms.contains_key(id), "动作帧必须让脚本新值覆盖旧草稿");
+    // 脚本改了选项集合时旧选择不再可信，草稿应被丢弃。
+    let changed: PluginStatus = serde_json::from_value(json!({
+        "state":"idle","label":"翻译","fields":[
+            {"key":"text","label":"原文","max":200,"multiline":true},
+            {"key":"target","label":"目标语言","max":80,"kind":"choice",
+             "choices":[{"value":"英语","label":"英语"},{"value":"法语","label":"法语"}],
+             "value":"英语"}
+        ]
+    }))?;
+    let mut interactions = InteractionState::default();
+    interactions.forms.insert(id.to_owned(), draft());
+    interactions.update_form(id, Some(&status), Some(&changed), false, Some((&sent, &reads)));
+    assert!(!interactions.forms.contains_key(id), "选项集合变化后旧草稿不再适用");
 
     let legacy: PluginStatus = serde_json::from_value(json!({
         "state":"idle","label":"旧插件","fields":[{"key":"text","label":"原文","max":200}]
     }))?;
-    let mut forms = BTreeMap::from([(id.to_owned(), draft())]);
-    retain_form_draft(Some(&legacy), false, &mut forms, id);
-    assert!(!forms.contains_key(id), "无 choice 字段时保持原来的清空行为");
+    let reads = std::collections::BTreeSet::from(["text".to_owned(), "target".to_owned()]);
+    let mut interactions = InteractionState::default();
+    interactions.forms.insert(id.to_owned(), draft());
+    interactions.update_form(id, Some(&legacy), Some(&legacy), false, Some((&sent, &reads)));
+    assert!(!interactions.forms.contains_key(id), "无 choice 字段时保持原来的清空行为");
     Ok(())
 }

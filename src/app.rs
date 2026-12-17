@@ -11,6 +11,9 @@ use crate::glass;
 use crate::lyrics;
 use crate::mail;
 use crate::model;
+#[cfg(all(windows, feature = "sdk-js"))]
+#[path = "christmas_ui.rs"]
+mod christmas_ui;
 use crate::paint::{self, Card, H};
 use crate::resident_date::ResidentDay;
 use crate::shape;
@@ -26,7 +29,6 @@ pub const PW: f32 = 419.0; // 展开面板宽
 pub const PH: f32 = 140.0; // 展开面板高
 const NAV_ARROW_X: f32 = 21.0;
 const NAV_ARROW_HIT_RADIUS: f32 = 13.0;
-#[cfg(feature="sdk-js")]
 pub(crate) const STATUS_BODY_MARGIN: f32 = NAV_ARROW_X + NAV_ARROW_HIT_RADIUS + 4.0;
 const PAGE_SHORTCUT_ROW_H: f32 = 24.0;
 pub const MUSIC_PAGE: usize = 0;
@@ -44,6 +46,10 @@ pub const WEATHER_PAGE: usize = 8;
 pub const PERFORMANCE_PAGE: usize = 9;
 pub const BLUETOOTH_PAGE: usize = 10;
 pub const TIME_ISLAND_PAGE: usize = 11;
+
+pub(crate) fn test_scenes_enabled()->bool {
+    cfg!(test) || option_env!("DAOZAI_TEST_BUILD")==Some("1")
+}
 pub(crate) const WEATHER_H: f32 = 232.0;
 pub(crate) const CALENDAR_H: f32 = 216.0;
 pub const BAR_W: f32 = 163.0; // 收起药丸宽
@@ -97,9 +103,6 @@ pub(crate) const PAGE_SHORTCUT_KEYS: [&str; PAGE_NAMES.len()] = [
 pub(crate) const PAGE_SETTINGS_TABS: [usize; PAGE_NAMES.len()] = [1,2,3,5,4,7,11,8,12,15,crate::extras::SETTINGS_TAB_WIRELESS,crate::extras::SETTINGS_TAB_TIME_ISLAND];
 
 // ---------- 动效参数 ----------
-/// 悬停意图缓冲：光标停留这么久才真正展开（期间药丸轻微胀大作为反馈），防误触。
-const HOVER_INTENT: f64 = 0.20;
-const MINIMAL_HOVER_INTENT: f64 = 0.40;
 /// 移开后等待多久开始收起；这段时间内回来不会收。
 const LEAVE_DELAY: f64 = 0.12;
 const PAGE_EDGE_OVERLAP: f32 = 8.0;
@@ -154,8 +157,9 @@ pub struct Env {
     pub screen_locked: bool,
     /// 正在生成岛仔演示录屏。
     pub recording: bool,
-    /// 因「全屏时隐藏」而隐藏岛体，沿用外壳对设置和所在屏幕的判断。
+    /// 所在屏幕已触发全屏隐藏或游戏防误触。
     pub fullscreen_hidden: bool,
+    pub island_hotkey_pressed: bool,
     /// 前台浏览器的顶部是否与岛重叠；岛仔自身窗口或暂不可读时为 None。
     pub browser_at_top: Option<bool>,
     pub media: NowPlaying,
@@ -189,7 +193,7 @@ impl Default for Env {
             clock: String::new(), today: String::new(), date: String::new(),
             battery: None, charging: false, network: None, cursor: None, desktop_cursor: None,
             cancel_position_drag: false, primary_down: None, idle_seconds: None, screen_locked: false,
-            recording: false, fullscreen_hidden: false, browser_at_top: None, media: NowPlaying::default(),
+            recording: false, fullscreen_hidden: false, island_hotkey_pressed: false, browser_at_top: None, media: NowPlaying::default(),
             volume: None, bt: Vec::new(), bt_ready: false, receivers: Vec::new(),
             screen: None, backdrop: None, glass_blur: false, opaque_surface: false,
             #[cfg(all(windows, feature = "sdk-material"))]
@@ -239,8 +243,11 @@ pub enum Cmd {
     RequestQqNotifications,
     DisconnectNotifications,
     SetAutostart(bool),
+    #[cfg(windows)]
+    SetIslandHotkey { enabled: bool, key: String },
     AddFiles,
     DragFile(PathBuf),
+    DragText(String),
     QuotaRefresh,
     QuotaConnected,
     QuotaChooseFile,
@@ -259,6 +266,8 @@ pub enum Cmd {
     CalendarTest(calendar::Config, String),
     /// 让外壳立即同步一次日历。
     CalendarSync,
+    TaskCalendarSync,
+    TaskCalendarTest(u64, calendar::Config, String),
     CalendarMonth(chrono::NaiveDate),
     /// 断开并删除日历配置（凭据由界面删除）。
     CalendarForget,
@@ -513,6 +522,7 @@ pub struct FrameOut {
     pub water_view_transition: bool,
     /// 展开、收起、翻页或内容滚动仍有画面需要逐帧交付。
     pub interactive_transition: bool,
+    pub plugin_action_changed: bool,
     pub repaint_after: std::time::Duration,
     pub cmds: Vec<Cmd>,
 }
@@ -536,6 +546,7 @@ pub(crate) struct Pomo {
     pub phase: Phase,
     pub remaining: f32,
     pub running: bool,
+    pub(crate) completion_pending: bool,
     #[cfg(feature="sdk-js")]
     configured_minutes: u32,
 }
@@ -543,6 +554,7 @@ pub(crate) struct Pomo {
 impl Pomo {
     pub(crate) fn reset_remaining(&mut self, seconds: f32) {
         self.remaining=seconds;
+        self.completion_pending=false;
         #[cfg(feature="sdk-js")]
         {self.configured_minutes=(seconds/60.0).round() as u32;}
     }
@@ -783,6 +795,56 @@ impl CalendarState {
 
 }
 
+#[derive(Default)]
+pub(crate) struct TaskCalendarState {
+    pub account: Option<calendar::Config>,
+    pub form: CalendarForm,
+    pub note: String,
+    pub note_error: bool,
+    test_id: u64,
+    pending_password: Option<String>,
+    feeds: Vec<TaskCalendarFeed>,
+}
+
+pub(crate) struct TaskCalendarFeed {
+    config: calendar::Config,
+    dedicated: bool,
+    pub batch: Option<calendar::TaskBatch>,
+    pub error: String,
+}
+
+impl TaskCalendarState {
+    fn load() -> Self {
+        Self { account: calendar::load_task_config(), ..Self::default() }
+    }
+
+    pub(crate) fn feed(&self, config: &calendar::Config) -> Option<&TaskCalendarFeed> {
+        let dedicated = self.account.is_some();
+        self.feeds.iter().find(|feed| feed.config == *config && feed.dedicated == dedicated)
+    }
+
+    fn accept(&mut self, config: calendar::Config, dedicated: bool, result: Result<calendar::TaskBatch, String>) {
+        // 同一平台只保留当前连接，等待其他账号的结果时仍可浏览其上次数据。
+        self.feeds.retain(|feed| feed.config.provider != config.provider || (feed.config == config && feed.dedicated == dedicated));
+        let index = self.feeds.iter().position(|feed| feed.config == config).unwrap_or_else(|| {
+            self.feeds.push(TaskCalendarFeed { config, dedicated, batch: None, error: String::new() });
+            self.feeds.len() - 1
+        });
+        let feed = &mut self.feeds[index];
+        match result {
+            Ok(batch) => {
+                feed.error.clear();
+                if let Some(previous) = feed.batch.as_mut().filter(|previous| batch.partial && !previous.partial) {
+                    previous.warning = batch.warning;
+                } else {
+                    feed.batch = Some(batch);
+                }
+            }
+            Err(error) => feed.error = error,
+        }
+    }
+}
+
 struct PositionDrag {
     original_display:String,
     original_monitor:Option<String>,
@@ -841,6 +903,8 @@ pub struct App {
     pub(crate) wireless_enhancement: crate::bt::halo_component::Component,
     #[cfg(feature="sdk-js")]
     pub(crate) plugins: crate::sdk_spike::local::LocalPlugins,
+    #[cfg(all(windows, feature = "sdk-js"))]
+    christmas: christmas_ui::ChristmasUi,
     #[cfg(feature="sdk-js")]
     plugin_form_focused: bool,
     #[cfg(feature="sdk-js")]
@@ -884,6 +948,7 @@ pub struct App {
     pub(crate) page_height: Spring,
     pub(crate) open: bool,
     hold_open: bool,
+    hotkey_waiting_for_mouse: bool,
     /// 顶栏为图钉让位的动画进度。
     pub(crate) hold_slot: f32,
     hover_since: Option<f64>,
@@ -918,9 +983,10 @@ pub struct App {
     #[cfg(feature="sdk-js")]
     plugin_canvas_frame: Option<(usize, crate::plugin_status_ui::InteractionResponse)>,
     page_from_offset: f32,
-    page_from_elapsed: f32,
+    page_from_opacity: f32,
+    page_from_title_opacity: f32,
     page_scroll_area: Option<Rect>,
-    page_dir: f32,
+    page_to_offset: f32,
     page_t0: f64,
     dots: [Spring; PAGE_NAMES.len()],
     wheel_delta: f32,
@@ -942,6 +1008,8 @@ pub struct App {
 
     // 置物架
     pub(crate) shelf_scroll: Spring,
+    #[cfg(windows)]
+    pub(crate) shelf_tools: crate::shelf_tools::Tools,
     pub(crate) shelf_first: usize,
     pub(crate) shelf_menu_rect: Option<Rect>,
     pub(crate) shelf_x: HashMap<PathBuf, Spring>,
@@ -951,6 +1019,10 @@ pub struct App {
     pub(crate) confirm_clear: Option<f64>,
     /// 置物架页的两个分栏：0 = 文件，1 = 剪贴板。
     pub(crate) shelf_tab: usize,
+    #[cfg(windows)]
+    pub(crate) smart_shelf: crate::shelf_smart::SmartShelf,
+    #[cfg(windows)]
+    pub(crate) shelf_api: crate::shelf_smart::ShelfApi,
     pub clipboard: crate::clipboard::Shared,
     pub(crate) clip_first: usize,
     pub(crate) clip_confirm_clear: Option<f64>,
@@ -998,6 +1070,9 @@ pub struct App {
     pub(crate) music_artwork: Option<(std::sync::Arc<egui::ColorImage>,egui::TextureHandle)>,
 
     forced_open_until:f64,
+    pub(crate) mouse_passthrough_enabled: bool,
+    #[cfg(windows)]
+    pub island_hotkey_error: bool,
     pub settings_open:bool,
     settings_window:std::sync::Arc<std::sync::Mutex<crate::settings_window::State>>,
     pub displays:Vec<crate::display_layout::Display>,
@@ -1039,7 +1114,7 @@ pub struct App {
     pub(crate) pending: Vec<Cmd>,
     pub(crate) todo_first: usize,
     pub(crate) todo_scroll_max: usize,
-    pub(crate) todo_choosing: bool,
+    pub(crate) todo_input_rect: Option<Rect>,
     pub(crate) pet: crate::pet::Pet,
     pub(crate) last_drink: Option<(u32, usize)>,
     // 其它
@@ -1088,6 +1163,7 @@ pub struct App {
     mail_lines_cache: Vec<(std::sync::Arc<str>, std::sync::Arc<str>, u32, std::sync::Arc<Vec<crate::mail_format::Line>>)>,
     /// v0.5.6：日历（CalDAV）配置、未来 24 小时事件与设置表单。
     pub(crate) calendar: CalendarState,
+    pub(crate) task_calendar: TaskCalendarState,
     pub(crate) quota: crate::quota_ui::State,
     /// 天气页的当前数据与后台拉取状态。
     pub(crate) weather: crate::weather::State,
@@ -1134,6 +1210,8 @@ impl App {
             wireless_enhancement: crate::bt::halo_component::Component::load(model::config_dir().join("wireless-battery")),
             #[cfg(feature="sdk-js")]
             plugins,
+            #[cfg(all(windows, feature = "sdk-js"))]
+            christmas: christmas_ui::ChristmasUi::default(),
             #[cfg(feature="sdk-js")]
             plugin_form_focused: false,
             #[cfg(feature="sdk-js")]
@@ -1175,6 +1253,7 @@ impl App {
             hover_open_area: None,
             hover_lock: false,
             hold_open: false,
+            hotkey_waiting_for_mouse: false,
             hold_slot: 0.0,
             reveal: 0.0,
             position_drag: None,
@@ -1194,9 +1273,10 @@ impl App {
             #[cfg(feature="sdk-js")]
             plugin_canvas_frame: None,
             page_from_offset: 0.0,
-            page_from_elapsed: PAGE_TURN_DURATION,
+            page_from_opacity: 0.0,
+            page_from_title_opacity: 0.0,
             page_scroll_area: None,
-            page_dir: 1.0,
+            page_to_offset: 0.0,
             page_t0: -10.0,
             dots: std::array::from_fn(|i| Spring::new(if i == initial_page { 16.0 } else { 4.0 }, 380.0, 0.86)),
             wheel_delta: 0.0,
@@ -1214,6 +1294,8 @@ impl App {
             drag_a: 0.0,
             drag_saved: None,
             shelf_scroll: Spring::new(0.0, 300.0, 0.9),
+            #[cfg(windows)]
+            shelf_tools: Default::default(),
             shelf_first: 0,
             shelf_menu_rect: None,
             shelf_x: HashMap::new(),
@@ -1221,6 +1303,10 @@ impl App {
             icons: Default::default(), avoidance: Default::default(),
             confirm_clear: None,
             shelf_tab: 0,
+            #[cfg(windows)]
+            smart_shelf: Default::default(),
+            #[cfg(windows)]
+            shelf_api: Default::default(),
             clipboard: crate::clipboard::Shared::new(clipboard_on),
             clip_first: 0,
             clip_confirm_clear: None,
@@ -1238,7 +1324,7 @@ impl App {
             sit_start: 0.0,
             sit_t: Spring::new(1.0, 400.0, 0.8),
             pomo: Pomo {
-                phase: Phase::Focus, remaining: focus_seconds, running: false,
+                phase: Phase::Focus, remaining: focus_seconds, running: false, completion_pending: false,
                 #[cfg(feature="sdk-js")]
                 configured_minutes: (focus_seconds/60.0).round() as u32,
             }, settings_editing:false,
@@ -1260,6 +1346,9 @@ impl App {
             music_artwork: None,
             #[cfg(feature="sdk-js")]
             settings_plugin:None,
+            mouse_passthrough_enabled: false,
+            #[cfg(windows)]
+            island_hotkey_error: false,
             forced_open_until:0.0, settings_open:false, settings_window:std::sync::Arc::new(std::sync::Mutex::new(crate::settings_window::State::load())), displays:Vec::new(), browser_at_top:false, browser_minimal_active:false, glass_tint:0.0, fluid:Default::default(), fluid_origin:Pos2::ZERO, fluid_art:None, fluid_title:String::new(), screen:None, horizontal_width:WIN_W, settings_focus_requested:false, settings_tab:0, settings_category:0, messenger_statuses:Default::default(), notification_apps:model::NotificationApps::load(), subpage:None, task_dialog:None,
             listener_status: crate::tr!("尚未连接", "Not connected").into(),
             notification_bell_until: 0.0, notification_bell_at: -10.0, notice: None, hud_notice: None, hud_alpha: 0.0, notice_width:Spring::new(0.0,CLOSE.0,CLOSE.1), notice_details:false, pending_messengers:Vec::new(), messenger_scroll:0.0, alerts: Default::default(), history: Default::default(), pending: vec![],
@@ -1267,7 +1356,7 @@ impl App {
             plugin_notice_ui: Default::default(),
             #[cfg(windows)]
             plugin_notice_host: Default::default(),
-            todo_first: 0, todo_scroll_max: 0, todo_choosing: false, pet: Default::default(), last_drink: None,
+            todo_first: 0, todo_scroll_max: 0, todo_input_rect: None, pet: Default::default(), last_drink: None,
             toast: None, toast_below: false,
             last_input: 0.0, system_idle: None,
             last_cursor: None,
@@ -1292,6 +1381,7 @@ impl App {
             mail: MailState { accounts: mail::load_accounts(), ..Default::default() },
             mail_lines_cache: Vec::new(),
             calendar: CalendarState::load(),
+            task_calendar: TaskCalendarState::load(),
             quota: crate::quota_ui::State::load(),
             weather,
             time_island: Default::default(),
@@ -1319,6 +1409,9 @@ impl App {
 
     #[cfg(all(windows, feature = "sdk-js", feature = "sdk-material"))]
     pub fn material_spec(&self) -> Option<crate::sdk_spike::local::MaterialSpec<'_>> {
+        if self.effective_skin() == model::Skin::GlassLens {
+            return Some(crate::material::glass_lens_spec(bar::animations_enabled()));
+        }
         self.plugins.active_material()
     }
 
@@ -1537,6 +1630,7 @@ impl App {
                 self.calendar.last_sync = at;
                 self.calendar.warning.clear();
             }
+            calendar::Event::TasksLoaded { .. } | calendar::Event::TasksTested { .. } => {}
             calendar::Event::MonthLoaded { config, month, result } => {
                 if !self.calendar.feeds.is_empty() {
                     if month!=self.calendar.view.month {return;}
@@ -1593,6 +1687,101 @@ impl App {
                     self.calendar.warning.clear();
                 }
             }
+        }
+    }
+
+    pub fn task_calendar_active(&self) -> bool {
+        self.module_on(TODO_PAGE) && (self.settings.calendar_read_tasks || self.task_calendar_testing())
+    }
+
+    pub fn task_calendar_is_dedicated(&self) -> bool { self.task_calendar.account.is_some() }
+
+    pub fn task_calendar_accounts(&self) -> impl Iterator<Item = &calendar::Config> {
+        let dedicated = self.task_calendar.account.as_ref();
+        let fallback = self.calendar.config.as_ref().filter(|_| self.calendar.feeds.is_empty());
+        let shared = self.calendar.feeds.iter().map(|feed| &feed.config).chain(fallback);
+        dedicated.into_iter().chain(shared.filter(move |cfg| dedicated.is_none() && !cfg.provider.exchange()))
+    }
+
+    pub(crate) fn synced_tasks(&self) -> impl Iterator<Item = &calendar::Task> {
+        self.task_calendar_accounts()
+            .filter(|_| self.settings.calendar_read_tasks)
+            .filter_map(|config| self.task_calendar.feed(config)?.batch.as_ref())
+            .flat_map(|batch| &batch.tasks)
+    }
+
+    pub(crate) fn open_task_calendar_form(&mut self) {
+        let existing = self.task_calendar.account.as_ref();
+        self.task_calendar.form = CalendarForm {
+            provider: existing.map_or(calendar::Provider::Custom, |cfg| cfg.provider),
+            server: existing.and_then(|cfg| cfg.server.clone()).unwrap_or_default(),
+            username: existing.map(|cfg| cfg.username.clone()).unwrap_or_default(),
+            ..Default::default()
+        };
+        self.task_calendar.note.clear();
+        self.task_calendar.note_error = false;
+        self.task_calendar.form.show_add_dialog();
+    }
+
+    pub(crate) fn task_calendar_testing(&self) -> bool { self.task_calendar.pending_password.is_some() }
+
+    pub(crate) fn close_task_calendar_form(&mut self) {
+        self.task_calendar.pending_password = None;
+        self.task_calendar.form.password.clear();
+        self.task_calendar.form.dismiss_add_dialog();
+    }
+
+    pub(crate) fn test_task_calendar(&mut self, config: calendar::Config, password: String) {
+        self.task_calendar.test_id += 1;
+        self.task_calendar.pending_password = Some(password.clone());
+        self.task_calendar.note.clear();
+        self.task_calendar.note_error = false;
+        self.pending.push(Cmd::TaskCalendarTest(self.task_calendar.test_id, config, password));
+    }
+
+    pub(crate) fn disconnect_task_calendar(&mut self) {
+        let Some(config) = self.task_calendar.account.as_ref() else { return; };
+        if let Err(error) = calendar::forget_task_connection(config) {
+            self.task_calendar.note = error;
+            self.task_calendar.note_error = true;
+            return;
+        }
+        self.task_calendar = TaskCalendarState { test_id: self.task_calendar.test_id, ..Default::default() };
+        self.settings.calendar_read_tasks = false;
+    }
+
+    pub fn task_calendar_event(&mut self, event: calendar::Event) {
+        if !self.module_on(TODO_PAGE) { return; }
+        match event {
+            calendar::Event::TasksLoaded { config, dedicated, result } => {
+                if self.settings.calendar_read_tasks && self.task_calendar_is_dedicated() == dedicated
+                    && self.task_calendar_accounts().any(|account| *account == config)
+                {
+                    self.task_calendar.accept(config, dedicated, result);
+                }
+            }
+            calendar::Event::TasksTested { id, config, result } => {
+                if self.task_calendar.test_id != id { return; }
+                let Some(password) = self.task_calendar.pending_password.take() else { return; };
+                match result.and_then(|batch| calendar::save_task_connection(&config, &password).map(|()| batch)) {
+                    Ok(batch) => {
+                        self.task_calendar.account = Some(config.clone());
+                        self.task_calendar.feeds.clear();
+                        self.task_calendar.accept(config, true, Ok(batch));
+                        self.task_calendar.form.dismiss_add_dialog();
+                        self.task_calendar.form.password.clear();
+                        self.task_calendar.note.clear();
+                        self.task_calendar.note_error = false;
+                        self.settings.calendar_read_tasks = true;
+                        self.settings.save();
+                    }
+                    Err(error) => {
+                        self.task_calendar.note = error;
+                        self.task_calendar.note_error = true;
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1900,7 +2089,7 @@ impl App {
     fn expand_page(&mut self) {
         if !self.open && self.page==TIME_ISLAND_PAGE {self.time_island=Default::default();}
         self.open=true;
-        self.w.tune(OPEN_W.0,OPEN_W.1);self.h.tune(OPEN_H.0,OPEN_H.1);
+        self.tune_opening();
         self.w.target=PW;self.h.target=self.expanded_height();
     }
     pub(crate) fn window_layout(&self)->std::sync::MutexGuard<'_,crate::settings_window::State>{
@@ -1918,6 +2107,10 @@ impl App {
             layout.lock().unwrap_or_else(|e|e.into_inner()).close();
             update.apply();
         })
+    }
+
+    pub fn active_mouse_passthrough_key(&self) -> Option<crate::model::MousePassthroughKey> {
+        self.mouse_passthrough_enabled.then_some(self.settings.mouse_passthrough_key)
     }
 
     pub fn open_settings(&mut self){
@@ -1998,7 +2191,10 @@ impl App {
         if page==SHELF_PAGE {self.clipboard.set_enabled(self.clipboard_active());}
         if !visible {
             match page {
-                FOCUS_PAGE=>self.pomo.running=false,
+                FOCUS_PAGE=>{
+                    self.pomo.running=false;
+                    self.pomo.completion_pending=false;
+                },
                 MAIL_PAGE=>self.close_mail_module(),
                 CALENDAR_PAGE=>{
                     self.calendar.view.loading=false;
@@ -2007,6 +2203,10 @@ impl App {
                     self.calendar.test_password.clear();
                     self.calendar.form.dismiss_add_dialog();
                     self.pending.retain(|cmd|!matches!(cmd,Cmd::CalendarTest(..)|Cmd::CalendarSync|Cmd::CalendarMonth(_)|Cmd::CalendarForget|Cmd::CalendarImport));
+                }
+                TODO_PAGE=>{
+                    self.close_task_calendar_form();
+                    self.pending.retain(|cmd| !matches!(cmd, Cmd::TaskCalendarTest(..) | Cmd::TaskCalendarSync));
                 }
                 BLUETOOTH_PAGE=>{
                     self.wireless_focus=None;
@@ -2203,7 +2403,7 @@ impl App {
     pub fn is_editing(&self) -> bool {
         #[cfg(feature="sdk-js")]
         if self.plugin_form_focused { return true; }
-        self.adding || self.editing.is_some() || self.todo_choosing || self.task_dialog.is_some() || self.calendar.draft.is_some() || self.settings_editing
+        self.adding || self.editing.is_some() || self.task_dialog.is_some() || self.calendar.draft.is_some() || self.settings_editing
     }
 
     pub fn foreground_changed(&mut self,ctx:&egui::Context) {
@@ -2231,15 +2431,24 @@ impl App {
         }
         self.music_volume_open=false;
         self.subpage=None;
-        // 连点时，尚在滑入的页面从当前的位置和透明度开始淡出。
         let elapsed = self.page_e();
-        self.page_from_offset = self.page_slide_offset(elapsed);
-        self.page_from_elapsed = elapsed;
-        self.page_from = self.page;
+        let outgoing = self.page_outgoing_opacity(elapsed);
+        let returning = outgoing > 0.5 && page == self.page_from;
+        let next_offset = if returning { self.page_from_offset } else { dir * PAGE_SLIDE };
+        // 连续切页时保留较亮的一页淡出。若切回它，让它从原位置接回正文。
+        if outgoing > 0.5 && !returning {
+            self.page_from_opacity = outgoing;
+            self.page_from_title_opacity = self.page_outgoing_title_opacity(elapsed);
+        } else {
+            self.page_from_offset = self.page_slide_offset(elapsed);
+            self.page_from_opacity = 1.0 - outgoing;
+            self.page_from_title_opacity = Self::page_header_alpha(elapsed);
+            self.page_from = self.page;
+        }
         self.page = page;
         if page==TIME_ISLAND_PAGE {self.time_island=Default::default();}
         if page==CALENDAR_PAGE {self.request_calendar_month(false);}
-        self.page_dir = dir;
+        self.page_to_offset = next_offset;
         self.page_t0 = self.t;
         self.dots_target();
         self.cancel_edit();
@@ -2250,11 +2459,16 @@ impl App {
     }
 
     fn page_slide_offset(&self, elapsed: f32) -> f32 {
-        self.page_dir * PAGE_SLIDE * (1.0 - smoothstep(0.0, PAGE_TURN_DURATION, elapsed))
+        self.page_to_offset * (1.0 - smoothstep(0.0, PAGE_TURN_DURATION, elapsed))
     }
 
-    fn page_slide_alpha(elapsed: f32) -> f32 {
-        smoothstep(0.03, 0.28, elapsed)
+    fn page_outgoing_opacity(&self, elapsed: f32) -> f32 {
+        if self.page_from == self.page || !self.module_on(self.page_from) { return 0.0; }
+        self.page_from_opacity * (1.0 - smoothstep(0.0, 0.20, elapsed))
+    }
+
+    fn page_outgoing_title_opacity(&self, elapsed: f32) -> f32 {
+        self.page_from_title_opacity * (1.0 - smoothstep(0.0, 0.10, elapsed))
     }
 
     fn page_header_alpha(elapsed: f32) -> f32 {
@@ -2273,7 +2487,6 @@ impl App {
         self.settings_editing=false;
         self.adding = false;
         self.editing = None;
-        self.todo_choosing = false;
         self.task_dialog=None;
         self.calendar.draft=None;
         self.buf.clear();
@@ -2500,6 +2713,10 @@ impl App {
             if let Some(index)=self.page.checked_sub(PAGE_NAMES.len()) {
                 let page=self.status_pages.get(index);
                 #[cfg(windows)]
+                if page.is_some_and(|(id, _)| id == crate::christmas_desktop::PLUGIN_ID) {
+                    return christmas_ui::PAGE_HEIGHT;
+                }
+                #[cfg(windows)]
                 if self.codex_panel.opened && page.is_some_and(|(id, _)| id == crate::codex_live_ui::SAMPLE_ID) {
                     return crate::codex_live_ui::PAGE_HEIGHT;
                 }
@@ -2541,7 +2758,19 @@ impl App {
         let elapsed = self.last_t.map(|at| (env.t - at).max(0.0) as f32).unwrap_or(0.0);
         self.last_t = Some(env.t);
         self.t = env.t;
+        #[cfg(windows)]
+        if let Some(error) = crate::settings_window::HiddenIconsEntry::Island.take_failure(&ctx) {
+            use crate::wechat::HiddenIconsError;
+            self.say(match error {
+                HiddenIconsError::ButtonUnavailable => crate::tr!("没有可显示的隐藏图标", "No hidden icons available"),
+                HiddenIconsError::Busy => crate::tr!("托盘正在响应，请稍后重试", "The tray is busy. Try again shortly."),
+                HiddenIconsError::TaskbarUnavailable | HiddenIconsError::PanelUnavailable =>
+                    crate::tr!("暂时无法打开托盘，请重试", "Could not open the tray. Try again."),
+            });
+            self.toast_below = !self.open;
+        }
         self.fullscreen_hidden=env.fullscreen_hidden;
+        if env.fullscreen_hidden { ui.disable(); }
         self.quota_tick();
         self.weather_tick();
         self.current_hour=env.hour();
@@ -2575,6 +2804,8 @@ impl App {
         }
         let mut cmds = Vec::new();
 
+        #[cfg(all(windows, feature="sdk-js"))]
+        self.plugins.poll_selection(&ctx, !env.recording && !env.screen_locked && !env.fullscreen_hidden);
         self.tick(env, dt, elapsed);
         #[cfg(all(windows, feature="sdk-js"))]
         self.tick_codex_live(&ctx, env);
@@ -2694,12 +2925,12 @@ impl App {
         let dock = self.dock();
 
         // ---------- 输入：拖放 ----------
-        let (hovering_files, dropped) = ctx.input(|i| {
+        let (hovering_files, dropped) = if env.fullscreen_hidden { (false, Vec::new()) } else { ctx.input(|i| {
             (
                 !i.raw.hovered_files.is_empty(),
                 i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>(),
             )
-        });
+        }) };
         #[cfg(all(windows, feature="sdk-js"))]
         let (plugin_drop_hovered, dropped) = {
             self.plugin_file_drop.poll(&self.plugins);
@@ -2739,8 +2970,14 @@ impl App {
         let hit = if side {self.side_hit_rect(win,p_prev,self.page_height.pos).translate(offset)} else {orient(self.hit_rect(cx, top, p_prev))};
         let page_before=self.page;
         let previous_menu=self.shelf_menu_rect.take();
-        let inside = env.cursor.is_some_and(|c| hit.contains(c) || previous_menu.is_some_and(|r|r.contains(c)));
+        let inside = !env.fullscreen_hidden && env.cursor.is_some_and(|c| hit.contains(c) || previous_menu.is_some_and(|r|r.contains(c)));
         let can_keep_hover = !env.fullscreen_hidden && !env.screen_locked && self.position_drag.is_none();
+        if !can_keep_hover {
+            self.hotkey_waiting_for_mouse = false;
+        } else if self.hotkey_waiting_for_mouse && inside {
+            self.hotkey_waiting_for_mouse = false;
+            self.hover_lock = false;
+        }
         if !can_keep_hover || !self.open && !self.hover_lock {
             self.hover_open_area = None;
         }
@@ -2791,10 +3028,16 @@ impl App {
         let island_prompt_pending = self.plugins.island_prompt_pending();
         #[cfg(not(feature="sdk-js"))]
         let island_prompt_pending = false;
-        if !island_prompt_pending && !plugin_notice_detail && (!self.is_editing() || self.todo_choosing) && page_hover && self.open && self.reveal > 0.95 {
+        let editing = self.is_editing();
+        let scrolling_todo_editor = self.page == TODO_PAGE && self.editing.is_some()
+            && env.cursor.is_some_and(|pointer| {
+                let cursor = pointer - (self.content_origin(win) + offset).to_vec2();
+                crate::pages::TODO_LIST_RECT.contains(cursor)
+            });
+        if !island_prompt_pending && !plugin_notice_detail && (!editing || scrolling_todo_editor) && page_hover && self.open && self.reveal > 0.95 {
             let (scroll, left, right, esc) = ctx.input(|i| (i.raw_scroll_delta.y, i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight), i.key_pressed(egui::Key::Escape)));
             if esc { self.hover_lock = true; }
-            if (left || right) && !self.todo_choosing {
+            if !editing && (left || right) {
                 self.wheel_delta=0.0;
                 self.navigate_page(right);
             } else if scroll!=0.0 {
@@ -2833,7 +3076,7 @@ impl App {
                         let clipboard_body=clipboard_tab && Rect::from_min_max(Pos2::new(42.0,31.0),Pos2::new(377.0,124.0)).contains(cursor);
                         let list=match self.page {
                             CALENDAR_PAGE=>self.calendar_scroll(cursor,env),
-                            4 if Rect::from_min_max(Pos2::new(196.0,31.0),Pos2::new(377.0,124.0)).contains(cursor)
+                            TODO_PAGE if crate::pages::TODO_LIST_RECT.contains(cursor)
                                 =>Some((&mut self.todo_first,self.todo_scroll_max)),
                             3 if clipboard_body
                                 =>Some((&mut self.clip_first,self.clipboard.lock().items.len().saturating_sub(crate::pages::CLIP_ROWS))),
@@ -2849,7 +3092,7 @@ impl App {
                             let changed=target!=*first;*first=target;changed
                         });
                         // 内容溢出时滚动列表并停在边界；未溢出时滚轮翻页。
-                        if !scrolled && !content_scrolls && !self.todo_choosing && self.t-self.wheel_page_at>=0.08 {
+                        if !editing && !scrolled && !content_scrolls && self.t-self.wheel_page_at>=0.08 {
                             self.navigate_page(next);
                             self.wheel_page_at=self.t;
                         }
@@ -2869,9 +3112,29 @@ impl App {
             || !env.cursor.is_some_and(|point|self.pinned_entry_rects.iter().any(|(edge,rect)|*edge==dock && rect.contains(point))));
         #[cfg(feature="sdk-js")]
         self.pinned_entry_rects.clear();
+        let was_open = self.open;
+        let mut hotkey_closed = false;
+        if env.island_hotkey_pressed && can_keep_hover && !self.is_editing() && !island_prompt_pending {
+            self.forced_open_until = 0.0;
+            if self.open {
+                self.hold_open = false;
+                self.hover_lock = true;
+                #[cfg(windows)]
+                if plugin_notice_detail { self.close_plugin_notice_detail(); }
+                #[cfg(feature="sdk-js")]
+                { self.plugin_keyboard = None; }
+                self.hotkey_waiting_for_mouse = false;
+                hotkey_closed = true;
+            } else {
+                self.leave_since = None;
+                self.hover_lock = false;
+                self.hotkey_waiting_for_mouse = !inside;
+                self.expand_page();
+            }
+        }
         let hover_wants_open = (page_hover || self.open && opening_area_hovered) && !self.hover_lock
             && (self.compact_notices() || self.notice.is_none() || self.open);
-        let want = plugin_notice_detail || self.hold_open || hover_wants_open || self.open && on_notice || (self.open && self.t<self.forced_open_until) || self.drag_hot || plugin_drop_hovered || volume_dragging || time_dragging || (self.is_editing() && self.open);
+        let want = plugin_notice_detail || self.hold_open || self.hotkey_waiting_for_mouse || hover_wants_open || self.open && on_notice || (self.open && self.t<self.forced_open_until) || self.drag_hot || plugin_drop_hovered || volume_dragging || time_dragging || (self.is_editing() && self.open);
         #[cfg(feature="sdk-js")]
         let want = {
             if crate::plugin_status_ui::plugin_actions_blocked(env) || plugin_notice_detail {
@@ -2881,8 +3144,8 @@ impl App {
             }
             want || self.open && (self.plugin_keyboard.is_some() || self.plugins.island_prompt_pending())
         };
-        let was_open = self.open;
-        self.morph(want, inside, env.t, dt);
+        let want = want && !hotkey_closed;
+        self.morph(want, hotkey_closed, env.t, dt);
         #[cfg(feature="sdk-js")]
         if !self.open || env.screen_locked || env.fullscreen_hidden {
             if let Some(saved) = self.pinned_return_page.take() {
@@ -2926,7 +3189,8 @@ impl App {
         let (offset,messenger_rect,notice_rect)=self.bar_parts(win,panel);
         let panel=panel.translate(offset);
         let cx=panel.center().x;
-        self.update_pet(env,cx,panel.top());
+        let pet_fit=if p<0.3 && self.notice.is_none() && (self.pet_a>0.004 || self.pet_enabled()) {self.resident_fit()}else{1.0};
+        self.update_pet(env,cx+self.resident.position(bar::PET)*pet_fit,panel.top());
         let appear=self.messenger_appear();
         let outside_badge=messenger_rect.filter(|_|appear>0.02);
         let pc = anim::clamp01(p);
@@ -2937,7 +3201,14 @@ impl App {
         let body=notice_shape.map_or(body,|notice|body.union(notice));
         let minimal_strip = self.effective_minimal() && !self.island_lyrics_active() && self.notice.is_none() && self.notification_bell().is_none();
         let minimal_pill = minimal_strip && pc < 0.02;
-        let flare = if minimal_pill || pill { 0.0 } else { lerp(5.0, FLARE, pc) };
+        let skin = self.effective_skin();
+        let flare = if minimal_pill || pill {
+            0.0
+        } else if skin == model::Skin::GlassLens {
+            lerp(5.0, 0.0, smoothstep(0.0, 1.0, pc))
+        } else {
+            lerp(5.0, FLARE, pc)
+        };
         let k = (w / PW).clamp(0.3, 1.1);
         let thickness = if side { crate::side_dock::SIDE_BAR_W } else { BAR_H };
         let radius = if minimal_pill { BAR_H_MIN / 2.0 } else if pill { (w.min(h) * 0.5).min(lerp(thickness * 0.5, 26.0, pc)) } else { lerp(12.5, RAD * k.min(1.0), pc) };
@@ -2977,7 +3248,16 @@ impl App {
             if !self.open || self.page!=0 || self.media.title.is_empty(){self.fluid.set_seek(None,0.0);}
             self.fluid.advance(env.t,dt);
         }
-        if !self.glassy() { self.paint_body(&painter, body, flare, flare_h, radius, feather); }
+        let animated_surface = !self.glassy() && skin.has_animated_surface()
+            && !minimal_pill && body.width() >= 12.0 && body.height() >= 12.0;
+        let surface_motion = animated_surface && !env.screen_locked && !env.fullscreen_hidden
+            && bar::animations_enabled();
+        let _body_slot = (!self.glassy()).then(|| self.paint_body(&painter, body, flare, flare_h, radius, feather));
+        if animated_surface {
+            let brightness = lerp(if inside { 1.0 } else { 0.78 }, 0.64, pc);
+            crate::animated_skin::draw(&painter, body, radius, (!pill).then_some((dock, flare, flare_h)),
+                skin, if surface_motion { self.t } else { 0.0 }, brightness, feather);
+        }
         #[cfg(all(windows, feature = "sdk-material"))]
         let material_layer = env.material_active.then(|| {
             let radius=if pill {radius.min(body.width().min(body.height())*0.5)} else {radius};
@@ -2988,16 +3268,17 @@ impl App {
                     egui::Stroke::new(1.0, Color32::from_white_alpha(80)), egui::StrokeKind::Inside,
                 ))
             } else { egui::Shape::Noop };
-            crate::material::Layer::reserve(&painter, ui.max_rect(), body, radius, pc, notch, dock, self.music_artwork.as_ref(), fallback)
+            let base_slot = if skin == model::Skin::GlassLens { _body_slot } else { None };
+            crate::material::Layer::reserve(&painter, ui.max_rect(), body, radius, pc, notch, dock, self.music_artwork.as_ref(), fallback, base_slot)
         });
         // 风景在标题、导航和装饰下方，拖动时仍能按本帧选中的时刻取色。
         self.time_island.repaint_after=None;
         if pc>0.45 && (self.page==TIME_ISLAND_PAGE || self.page_from==TIME_ISLAND_PAGE && self.page_e()<PAGE_TURN_DURATION) {
-            let skin=self.effective_skin();
             self.time_island.backdrop=Some(crate::time_island::Backdrop{
                 slot:painter.add(egui::Shape::Noop),rect:panel,radius,dock,
                 shoulder:(!pill).then_some((flare,flare_h)),palette,
-                translucent:skin.is_glass() || self.glassy() || matches!(skin,model::Skin::Fluid),
+                translucent:skin.is_glass() || self.glassy() || skin.has_animated_surface()
+                    || matches!(skin,model::Skin::GlassLens|model::Skin::Fluid),
             });
         }
         if lifted > 0.01 {self.paint_lift_halo(&painter, body, flare, flare_h, radius, lifted.min(1.0));}
@@ -3014,6 +3295,11 @@ impl App {
             painter.line_segment([center-along*length,center+along*length],egui::Stroke::new(2.5,Color32::from_white_alpha((210.0*strength) as u8)));
         }
         let center_guide=self.paint_center_rim(&painter, body, panel, flare, flare_h, radius, env.screen);
+        #[cfg(all(windows, feature = "sdk-js"))]
+        if !env.fullscreen_hidden && !env.screen_locked && self.plugins.christmas_effects().1 {
+            let outline = (!pill && !minimal_pill).then(|| shape::outline_docked(body, dock, flare, flare_h, radius));
+            crate::christmas_desktop::paint_island(&painter, body, outline.as_deref(), radius);
+        }
         let content_from=crate::skin_paint::shape_count(&ctx,layer);
 
         // 内容只随形体「揭开」：不缩放，按面板裁剪，到 55% 才开始淡入
@@ -3105,10 +3391,10 @@ impl App {
         if pet_alpha>0.004 && !minimal_pill {
             let y=(h.min(self.base_size().1)-BAR_H).max(0.0)/2.0;
             // 吉祥物跟随皮肤换色：浅色底上变成深色版本，保持清晰。
-            let fit=if self.notice.is_some(){1.0}else{self.resident_fit()};
-            self.pet.draw(&base.scaled(cx-origin.x,15.0,fit).shifted(0.0,y).faded(pet_alpha),cx-origin.x+self.resident.position(bar::PET),self.t,palette);
+            self.pet.draw(&base.scaled(cx-origin.x,15.0,pet_fit).shifted(0.0,y).faded(pet_alpha),cx-origin.x+self.resident.position(bar::PET),self.t,palette);
         }
         let previous_scroll=self.content_scroll.take();
+        self.todo_input_rect = None;
         #[cfg(feature="sdk-js")]
         if !was_open && self.open && self.pinned_return_page.is_some() {
             self.hover_open_area = Some(hit.translate(-win.center().to_vec2()));
@@ -3139,8 +3425,12 @@ impl App {
             } else {origin};
             self.toast_layer(&Card::new(ui,toast_origin,win),if bottom {-36.0}else{h+8.0})
         }else{None};
-        if !plugin_notice_detail && (self.adding||self.editing.is_some()) && reveal > 0.9 && self.page == 4 && self.page_e() > 0.25 {
-            self.input_field(ui, origin, &mut cmds);
+        if reveal > 0.9 && self.page == TODO_PAGE && self.page_e() > 0.25 {
+            if let Some(rect) = self.todo_input_rect {
+                self.input_field(ui, rect, &mut cmds);
+            } else if self.editing.is_some() {
+                self.todo_input_focused = false;
+            }
         }
 
         if !plugin_notice_detail && self.task_dialog.is_some() && reveal>0.9 {self.task_editor_inputs(ui,origin,&mut cmds);}
@@ -3219,7 +3509,11 @@ impl App {
             && (self.water_view_t.target != self.water_view as f32 || !self.water_view_t.settled(1.0));
         let scrolling=previous_scroll.zip(self.content_scroll).is_some_and(|((old_id,old_y),(id,y))| old_id==id && old_y!=y);
         let resizing=!self.w.settled(PW) || !self.h.settled(self.expanded_height());
-        let shelf_scrolling=self.open && self.page==3 && self.shelf_tab==0 && !self.shelf.items.is_empty()
+        #[cfg(windows)]
+        let shelf_visible=matches!(self.smart_shelf,crate::shelf_smart::SmartShelf::Idle);
+        #[cfg(not(windows))]
+        let shelf_visible=true;
+        let shelf_scrolling=shelf_visible && self.open && self.page==3 && self.shelf_tab==0 && !self.shelf.items.is_empty()
             && (self.shelf_scroll.target!=self.shelf_first as f32 || !self.shelf_scroll.settled(1.0)
                 || self.shelf_x.values().any(|s|!s.settled(68.0)));
         let pet_fading=self.pet_a>0.001 && self.pet_a<0.999;
@@ -3268,11 +3562,13 @@ impl App {
         };
         #[cfg(not(feature="sdk-js"))]
         let (pinned_repaint, pinned_animating, pinned_animation_ended) = (None,false,false);
-        let animating=transitioning || ambient || canvas_animating || pinned_animating || pet_visible && self.pet.state!=PetState::Sleeping;
+        let animating=transitioning || ambient || surface_motion || canvas_animating || pinned_animating || pet_visible && self.pet.state!=PetState::Sleeping;
         // 交互形变随屏刷新，背景内容按各自节奏更新。
         let repaint_after=if interactive_transition {env.interaction_interval}
             else if transitioning {crate::display_layout::DEFAULT_INTERACTION_INTERVAL}
-            else {Duration::from_secs_f64(if ambient{1.0/30.0}else if pet_visible{if self.pet.state==PetState::Sleeping{0.1}else{0.05}}else{1.0})};
+            else if ambient || surface_motion && (inside || self.open) {Duration::from_secs_f64(1.0/30.0)}
+            else if surface_motion {Duration::from_millis(50)}
+            else {Duration::from_secs_f64(if pet_visible{if self.pet.state==PetState::Sleeping{0.1}else{0.05}}else{1.0})};
         let repaint_after=repaint_after
             .min(canvas_repaint.unwrap_or(std::time::Duration::MAX))
             .min(pinned_repaint.unwrap_or(std::time::Duration::MAX));
@@ -3282,6 +3578,10 @@ impl App {
         #[cfg(feature="sdk-js")]
         let repaint_after=if pet_visible {
             repaint_after.min(self.pet.body_frame_delay().unwrap_or(std::time::Duration::MAX))
+        } else { repaint_after };
+        #[cfg(feature="sdk-js")]
+        let repaint_after=if self.plugins.has_queued_status_action() {
+            repaint_after.min(Duration::from_millis(32))
         } else { repaint_after };
         cmds.append(&mut self.pending);
         let next_hit=if side {self.side_hit_rect(win,self.progress(),self.page_height.pos).translate(offset)} else {orient(self.hit_rect(cx,top,self.progress()))};
@@ -3343,6 +3643,10 @@ impl App {
             water_view_transition,
             // 常驻动画按环境帧交付，结束时交付一次完整的最终画面。
             interactive_transition:interactive_transition || canvas_animating || pinned_animation_ended,
+            #[cfg(feature="sdk-js")]
+            plugin_action_changed:self.plugins.take_action_update(),
+            #[cfg(not(feature="sdk-js"))]
+            plugin_action_changed:false,
             repaint_after,
             cmds,
         }
@@ -3418,8 +3722,11 @@ impl App {
     fn unread_slot(&self,height:f32)->f32 {
         if self.unread_count()>=3 {(height-4.0)/3.0} else {UNREAD_SLOT}
     }
+    fn focus_completion_visible(&self)->bool {
+        self.open && self.pomo.completion_pending && self.settings.notifications && !self.fullscreen_hidden
+    }
     fn unread_count(&self)->usize {
-        let count=self.pending_messengers.len()+self.health_badges().len();
+        let count=self.pending_messengers.len()+self.health_badges().len()+usize::from(self.focus_completion_visible());
         #[cfg(windows)]
         let count=count+self.plugin_notice_ui.item_count();
         count
@@ -3500,6 +3807,7 @@ impl App {
         if scale<0.02 || self.open && (self.calendar.draft.is_some() || self.task_dialog.is_some()){return None;}
         let side_column=self.side() && self.notice.is_none();
         let length=self.unread_stack_len(!side_column);
+        if length==0.0{return None;}
         let (width,height)=if side_column {(32.0,length)}else{(length,BAR_H)};
         let (width,height)=(width*scale,height*scale);
         let (x,y)=if side_column {
@@ -3526,9 +3834,27 @@ impl App {
         let c=c.faded(self.messenger_appear());
         let inner=c.clipped(0.0,2.0,UNREAD_W,height-4.0);
         let x=UNREAD_W/2.0;
+        let focus=usize::from(self.focus_completion_visible());
+        if focus!=0 {
+            let cy=2.0+slot*0.5-self.messenger_scroll;
+            paint::stopwatch(&inner,x,cy,14.0,0.0,theme::WHITE);
+            inner.circle(x+10.0,cy-9.0,2.6,Color32::from_rgb(255,59,48));
+            let label=if self.pomo.phase==Phase::Rest {
+                crate::tr!("专注时间到 · 点击确认", "Focus finished · Click to acknowledge")
+            }else{crate::tr!("休息时间到 · 点击确认", "Break finished · Click to acknowledge")};
+            let button=crate::quota_ui::bar_tooltip(inner.hit(0.0,cy-slot/2.0,UNREAD_W,slot,"focus-completion"),label.into());
+            if button.clicked(){
+                self.pomo.completion_pending=false;
+                let is_focus=|alert:&Alert|alert.source==crate::extras::AlertSource::Internal && alert.page==FOCUS_PAGE;
+                self.alerts.retain(|alert|!is_focus(alert));
+                if self.notice.as_ref().is_some_and(is_focus) {
+                    self.notice=None;
+                }
+            }
+        }
         for i in 0..self.pending_messengers.len() {
             let u=self.pending_messengers[i];
-            let cy=2.0+slot*(i as f32+0.5)-self.messenger_scroll;
+            let cy=2.0+slot*((i+focus) as f32+0.5)-self.messenger_scroll;
             if cy< -slot || cy>height+slot {continue;}
             let scale=u.source.adapter().icon_scale;
             crate::extras::messenger_icon(&inner.scaled(x,cy,scale),x,cy,u.source);
@@ -3544,7 +3870,7 @@ impl App {
             if button.clicked(){cmds.push(Cmd::ViewMessenger(u));}
         }
         let health=self.health_badges();
-        let health_offset=self.pending_messengers.len();
+        let health_offset=focus+self.pending_messengers.len();
         #[cfg(windows)]
         self.draw_plugin_notice_capsule(&inner, health_offset+health.len(), slot, height, self.messenger_scroll, UNREAD_W, cmds);
         for (i,kind) in health.into_iter().enumerate() {
@@ -3606,9 +3932,8 @@ impl App {
     /// 展开面板，让旁边的未读胶囊露出来。
     pub(crate) fn reveal_unread(&mut self){
         self.notice=None;
-        self.open=true; self.forced_open_until=self.t+4.0;
-        self.w.tune(OPEN_W.0,OPEN_W.1);self.h.tune(OPEN_H.0,OPEN_H.1);
-        self.w.target=PW;self.h.target=self.expanded_height();
+        self.expand_page();
+        self.forced_open_until=self.t+4.0;
     }
     fn notice_rect(&self,panel:Rect)->Option<Rect>{
         if !self.compact_notices(){return None;}
@@ -3677,7 +4002,7 @@ impl App {
     pub(crate) fn skin_palette(&self)->Option<crate::skin_paint::Palette> {
         #[cfg(feature="sdk-js")]
         if let Some(skin)=self.plugins.active_skin() {return Some(skin.palette);}
-        match self.settings.skin {model::Skin::Cream=>Some(crate::skin_paint::CREAM),model::Skin::GlassLight=>Some(crate::skin_paint::GLASS_LIGHT),model::Skin::GlassDark=>Some(crate::skin_paint::GLASS_DARK),model::Skin::Classic|model::Skin::Fluid=>None}
+        match self.settings.skin {model::Skin::Cream=>Some(crate::skin_paint::CREAM),model::Skin::GlassLight=>Some(crate::skin_paint::GLASS_LIGHT),model::Skin::GlassDark=>Some(crate::skin_paint::GLASS_DARK),model::Skin::Classic|model::Skin::Fluid|model::Skin::StarRain|model::Skin::GlassLens|model::Skin::DeepSea=>None}
     }
 
     /// 设置页预览用的岛体底色：没有真实模糊，毛玻璃按较实的玻璃表现。
@@ -3702,6 +4027,8 @@ impl App {
             model::Skin::GlassLight=>{let [r,g,b]=glass::LIGHT_GROUND.map(|v|(v*255.0).round() as u8);Color32::from_rgba_unmultiplied(r,g,b,alpha)}
             model::Skin::Cream=>{let [r,g,b]=crate::skin_paint::CREAM.paper;Color32::from_rgb(r,g,b)}
             model::Skin::Classic=>Color32::BLACK,
+            model::Skin::StarRain|model::Skin::DeepSea=>crate::animated_skin::BASE,
+            model::Skin::GlassLens=>Color32::from_rgba_unmultiplied(16,17,22,174),
             model::Skin::Fluid=>self.fluid.compose(0.5,0.5,1.0,1.0,0.0),
         }
     }
@@ -3713,7 +4040,7 @@ impl App {
     }
 
     /// 绘制岛体（或通知胶囊）的本体：经典皮肤为纯黑；毛玻璃为着色底 + 顶部柔光 + 边缘高光。
-    fn paint_body(&self,painter:&egui::Painter,rect:Rect,flare:f32,flare_h:f32,radius:f32,feather:f32){
+    fn paint_body(&self,painter:&egui::Painter,rect:Rect,flare:f32,flare_h:f32,radius:f32,feather:f32) -> egui::layers::ShapeIdx {
         let skin=self.effective_skin();
         if skin==model::Skin::Fluid {
             let pill=self.settings.island_shape==model::IslandShape::Pill;
@@ -3733,21 +4060,20 @@ impl App {
             if self.dock()!=model::Dock::Top && !pill {
                 for vertex in &mut mesh.vertices {vertex.pos=map.apply(vertex.pos);}
             }
-            painter.add(egui::Shape::mesh(mesh));
-            return;
+            return painter.add(egui::Shape::mesh(mesh));
         }
         if self.settings.island_shape==model::IslandShape::Pill {
             let radius=radius.min(rect.height().min(rect.width())*0.5);
-            painter.rect_filled(rect,radius,self.glass_fill());
+            let fill = painter.rect_filled(rect,radius,self.glass_fill());
             if skin.is_glass() && rect.height()>=10.0 {
                 painter.rect_stroke(rect,radius,egui::Stroke::new(1.0_f32,self.glass_rim()),egui::StrokeKind::Inside);
             }
-            return;
+            return fill;
         }
         let dock=self.dock();
         if dock!=model::Dock::Top {
-            shape::fill_docked(painter,rect,dock,flare,flare_h,radius,self.glass_fill(),feather);
-            if !skin.is_glass() {return;}
+            let fill = shape::fill_docked(painter,rect,dock,flare,flare_h,radius,self.glass_fill(),feather);
+            if !skin.is_glass() {return fill;}
             if skin==model::Skin::GlassLight {
                 let sheen=Color32::from_white_alpha(15);
                 shape::fill_gradient_docked(painter,rect,dock,flare,flare_h,radius,sheen,Color32::TRANSPARENT,(rect.width()*0.6).min(64.0),feather);
@@ -3758,10 +4084,10 @@ impl App {
                     else {Rect::from_min_max(rect.min+Vec2::new(0.5,0.5),rect.max-Vec2::new(0.0,0.5))};
                 painter.add(egui::Shape::line(shape::outline_docked(edge,dock,flare,flare_h,(radius-0.5).max(0.0)),egui::Stroke::new(1.0_f32,self.glass_rim())));
             }
-            return;
+            return fill;
         }
-        shape::fill(painter,rect,flare,flare_h,radius,self.glass_fill(),feather);
-        if !skin.is_glass() {return;}
+        let fill = shape::fill(painter,rect,flare,flare_h,radius,self.glass_fill(),feather);
+        if !skin.is_glass() {return fill;}
         // 玻璃厚度带来的上亮下暗：顶部白光在前 60% 高度（最多 64 点）内淡出；浅色玻璃更亮。
         if skin==model::Skin::GlassLight {
             let sheen=Color32::from_white_alpha(15);
@@ -3771,6 +4097,7 @@ impl App {
             let edge=Rect::from_min_max(rect.min+Vec2::new(0.5,0.0),rect.max-Vec2::new(0.5,0.5));
             painter.add(egui::Shape::line(shape::outline(edge,flare,flare_h,(radius-0.5).max(0.0)),egui::Stroke::new(1.0_f32,self.glass_rim())));
         }
+        fill
     }
 
     /// 拿起时沿岛体轮廓的一圈柔光：外圈宽而淡，内圈细而亮。
@@ -3799,7 +4126,7 @@ impl App {
             let current_id=&self.settings.display_id;
             let monitor=if *current_id==drag.original_display {drag.original_monitor.as_ref()}else{Some(current_id)};
             let disconnected=monitor.is_some_and(|id|!self.displays.iter().any(|d|d.id==*id));
-            if disconnected || env.cancel_position_drag || ctx.input(|i|i.key_pressed(egui::Key::Escape)) {
+            if disconnected || env.fullscreen_hidden || env.cancel_position_drag || ctx.input(|i|i.key_pressed(egui::Key::Escape)) {
                 self.settings.display_id=drag.original_display;
                 (self.settings.dock,self.settings.island_offset)=drag.original;
                 self.drag_glide=None;
@@ -4024,11 +4351,18 @@ impl App {
         self.drag_lift.vel=self.drag_lift.vel.max(4.0);
     }
 
+    fn tune_opening(&mut self) {
+        let rate = self.settings.expand_speed.motion_rate();
+        // 保持阻尼比，等比例调整刚度和阻尼带来的展开速度。
+        self.w.tune(OPEN_W.0 * rate * rate, OPEN_W.1);
+        self.h.tune(OPEN_H.0 * rate * rate, OPEN_H.1);
+    }
+
     /// 悬停状态机：意图缓冲 → 弹簧展开 → 离开延迟 → 临界阻尼收起；全程可打断。
-    fn morph(&mut self, want: bool, inside: bool, t: f64, dt: f32) {
+    fn morph(&mut self, want: bool, close_now: bool, t: f64, dt: f32) {
         let (bw, bh) = self.base_size();
-        if self.position_drag.is_some() {
-            // 拿起后面板快速收成常驻形态；放大效果由 `drag_scale` 叠加在外形上。
+        if self.fullscreen_hidden || self.position_drag.is_some() {
+            // 全屏期间清掉悬停意图，鼠标离开原区域后才重新接受悬停。
             self.open=false;
             self.hover_lock=true;
             self.hover_since=None;
@@ -4039,16 +4373,16 @@ impl App {
             self.h.tune(CLOSE.0, CLOSE.1);
             self.w.target=bw;
             self.h.target=bh;
+            if self.fullscreen_hidden {
+                self.w.snap(bw);
+                self.h.snap(bh);
+            }
         } else if want {
             self.leave_since = None;
             let since = *self.hover_since.get_or_insert(t);
-            let intent=if self.effective_minimal() {MINIMAL_HOVER_INTENT}else{HOVER_INTENT};
+            let intent = self.settings.expand_speed.hover_delay(self.effective_minimal());
             if !self.open && (self.drag_hot || t - since >= intent) {
-                self.open = true;
-                self.w.tune(OPEN_W.0, OPEN_W.1);
-                self.h.tune(OPEN_H.0, OPEN_H.1);
-                self.w.target = PW;
-                self.h.target = self.expanded_height();
+                self.expand_page();
                 if self.drag_hot {
                     // 拖入不等缓冲，直接给一点初速度，30 ms 内就能看到形变
                     self.w.vel = self.w.vel.max(600.0);
@@ -4066,7 +4400,7 @@ impl App {
             self.hover_since = None;
             if self.open {
                 let since = *self.leave_since.get_or_insert(t);
-                if t - since >= LEAVE_DELAY {
+                if close_now || t - since >= LEAVE_DELAY {
                     self.open = false;
                     self.music_volume_open=false;
                     self.leave_since = None;
@@ -4084,7 +4418,6 @@ impl App {
                 self.h.target = bh;
             }
         }
-        let _ = inside;
         self.page_height.target=self.expanded_height();
         if self.open {self.h.target=self.page_height.target;}
         self.page_height.step(dt);
@@ -4101,7 +4434,9 @@ impl App {
             if self.open || self.h.pos > start + 0.5 {
                 let k = ((self.h.pos - start) / (full - start).max(1.0)).clamp(0.0, 1.0);
                 let ease = 1.0 - (1.0 - k) * (1.0 - k);
-                self.w.pos = lerp(from, PW, ease);
+                let width = lerp(from, PW, ease);
+                // 展开时切到更高的页面，不能把已经收窄的宽度重新拉向常驻条。
+                self.w.pos = if self.open { width.min(prev_w.max(PW)) } else { width };
                 self.w.vel = 0.0;
                 self.w.target = if self.open {PW} else {bw};
             }
@@ -4181,7 +4516,7 @@ impl App {
         let battery_space=if show_battery {24.0}else{0.0};
         let group = battery_space + date_w + 8.0 + clock_w;
         // 顶栏共用日程「新增」和天气「刷新」之间的空间，切页时日期和时钟保持原位。
-        let (left,right)=(155.0,300.0-self.header_music_shift());
+        let (left,right)=(155.0,300.0-self.right_header_shift());
         // 直接过渡时钟实际需要移动的距离，避免先等边界追上，再在最后几帧挤动文字。
         let ctx=base.ui.ctx();
         let target_fit=((right-left)/group).min(1.0);
@@ -4257,7 +4592,7 @@ impl App {
             }
         }
         if has_music && (p>0.1 || layout.x[bar::MUSIC].is_some()) {
-            let x=lerp(local_cx+layout.x[bar::MUSIC].unwrap_or(0.0),367.0-self.header_music_shift(),m);
+            let x=lerp(local_cx+layout.x[bar::MUSIC].unwrap_or(0.0),367.0-self.right_header_shift(),m);
             let y=lerp(15.0,18.0,m);
             paint::playback_bars(base,x,y,self.t,self.media.playing,theme::WHITE);
             if self.open && reveal>0.6 && base.hit(x-13.0,y-14.0,26.0,28.0,"header-music")
@@ -4292,7 +4627,8 @@ impl App {
                     if let Some(x) = layout.x[slot] {
                         let x = local_cx + x;
                         let width = layout.widths[slot];
-                        if c.live && c.rect(x - width / 2.0, 4.0, width, 22.0).intersect(c.painter.clip_rect()).is_positive() {
+                        let height = display.content_height(false);
+                        if c.live && c.rect(x - width / 2.0, (BAR_H - height) / 2.0, width, height).intersect(c.painter.clip_rect()).is_positive() {
                             self.visible_plugin_pins.push(index);
                         }
                         if let Some(rect) = display.entry_rect(&c, x, 15.0, width, false) {
@@ -4348,7 +4684,6 @@ impl App {
     }
 
     fn update_pet(&mut self, env: &Env, cx: f32, top:f32) {
-        let cx=cx+self.resident.position(bar::PET);
         let idle = self.idle_for();
         if self.pet.last_idle >= self.opts.pet_idle && idle < 1.0
             && matches!(self.pet.state, PetState::Dozing | PetState::Sleeping) {
@@ -4356,7 +4691,8 @@ impl App {
         }
         self.pet.last_idle = idle;
         self.pet.hovered = env.cursor.is_some_and(|p| (p.x-cx).abs() <= BAR_W/2.0+24.0 && (top..top+70.0).contains(&p.y));
-        self.pet.worried = self.settings.show_battery && env.battery.is_some_and(|v|v<=20) && !env.charging || env.network == Some(false);
+        let low_battery=self.settings.show_battery && env.battery.is_some_and(|v|v<=20) && !env.charging;
+        self.pet.worried = low_battery || env.network == Some(false);
         let allowed = self.pet_enabled();
         if !allowed { self.pet.reaction = None; self.pet.waking_until = 0.0; self.pet.expressions.clear(); }
         let available = allowed && !self.open && !self.drag_hot;
@@ -4365,7 +4701,14 @@ impl App {
         let visible = available && self.pet_a > 0.7 && self.progress() < 0.1;
         self.pet.advance(self.dt, visible);
         let state = self.pet_state();
-        let gaze = env.cursor.map(|p| [((p.x-cx)/28.0).clamp(-3.0,3.0), ((p.y-top-15.0)/40.0).clamp(-1.0,1.5)])
+        let temperatures=if allowed && self.settings.performance_temperature && self.module_on(PERFORMANCE_PAGE) {
+            [self.performance.latest.cpu_temp,self.performance.latest.gpu_temp]
+        }else{[None,None]};
+        self.pet.environment(low_battery,temperatures,self.current_hour);
+        let speed=self.drag_glide.filter(|_|available && bar::animations_enabled())
+            .map_or(0.0,|glide|glide.vel/model::ISLAND_OFFSET_MAX as f32);
+        self.pet.follow_drag(speed,self.dt);
+        let gaze = env.cursor.map(|p| crate::pet::pointer_gaze(p.x-cx,p.y-top-15.0))
             .unwrap_or([(self.t as f32 * 0.35).sin()*0.8, 0.0]);
         self.pet.step(state, self.t, self.dt, gaze, visible);
     }
@@ -4377,8 +4720,31 @@ impl App {
         self.hold_open || self.page==SHELF_PAGE && self.calendar.draft.is_none() && self.task_dialog.is_none()
     }
 
-    pub(crate) fn header_music_shift(&self)->f32 {
+    pub(crate) fn right_header_shift(&self)->f32 {
+        if cfg!(windows) && self.settings.show_tray_shortcut {
+            // 托盘固定在图钉左侧，播放时把声波留在托盘左侧。
+            return if self.media.is_music() {56.0} else {28.0};
+        }
         if self.media.is_music() {28.0*smoothstep(0.0,0.65,self.hold_slot)}else{0.0}
+    }
+
+    #[cfg(windows)]
+    fn draw_tray_shortcut(&self,c:&Card) {
+        use crate::settings_window::{HiddenIconsAction, HiddenIconsEntry};
+        if !self.settings.show_tray_shortcut || !self.open || self.reveal<0.85 {return;}
+        let Some(button)=c.edge_control(326.0,4.0,26.0,28.0) else{return;};
+        let entry=HiddenIconsEntry::Island;
+        let busy=matches!(entry.current(c.ui.ctx()),HiddenIconsAction::Opening);
+        let button=if busy {button.ghost().faded(0.55)} else {button};
+        let label=crate::tr!("显示隐藏的图标", "Show hidden icons");
+        let response=button.hit(326.0,4.0,26.0,28.0,"system-tray")
+            .on_hover_text(label).on_hover_cursor(egui::CursorIcon::PointingHand);
+        response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,button.live,label));
+        let (hover,press)=button.hover_t(&response);
+        button.circle(339.0,18.0,12.0,Color32::from_white_alpha((hover*28.0+press*20.0) as u8));
+        button.scaled(339.0,18.0,1.0-press*0.08).path(&[(334.5,20.0),(339.0,15.5),(343.5,20.0)],
+            1.7,paint::mix(theme::GRAY,theme::WHITE,0.45+0.55*hover));
+        if response.clicked() {entry.start(c.ui.ctx());}
     }
 
     fn draw_hold_open(&mut self,c:&Card) {
@@ -4407,6 +4773,8 @@ impl App {
     }
 
     fn panel_body(&mut self, c: &Card, env: &Env, cmds: &mut Vec<Cmd>) -> bool {
+        #[cfg(windows)]
+        self.draw_tray_shortcut(c);
         let settings_card=if self.side() {c.edge_control(380.0,4.0,28.0,28.0)} else {Some(c.clone())};
         if let Some(c)=settings_card {
             let settings=c.hit(380.0,4.0,28.0,28.0,"page-settings").on_hover_text(crate::tr!("打开{}设置窗口", "Open {} settings";self.navigation_page_name(self.page)));
@@ -4444,12 +4812,12 @@ impl App {
         let e = self.page_e();
         let in_tx = e < PAGE_TURN_DURATION && self.page_from != self.page;
         if in_tx {
-            // 旧页停在当前位置淡出，新页朝目标单向滑入。
-            let old_a = Self::page_slide_alpha(self.page_from_elapsed) * (1.0 - smoothstep(0.0, 0.16, e));
-            let new_a = Self::page_slide_alpha(e);
-            if old_a > 0.0 && self.module_on(self.page_from) {
+            // 两页共用一条淡入淡出曲线，避免正文同时过暗。
+            let old_a = self.page_outgoing_opacity(e);
+            let new_a = 1.0 - old_a;
+            if old_a > 0.0 {
                 let oc = c.faded(old_a).ghost();
-                let old_header=c.faded(Self::page_header_alpha(self.page_from_elapsed)*(1.0-smoothstep(0.0,0.10,e))).ghost();
+                let old_header=c.faded(self.page_outgoing_title_opacity(e)).ghost();
                 self.page_title(self.page_from, &old_header);
                 self.render_page(self.page_from, &oc.shifted(self.page_from_offset, 0.0), &old_header, env, &mut Vec::new());
             }
@@ -4499,6 +4867,15 @@ impl App {
     }
 
     #[cfg(feature="sdk-js")]
+    fn keyboard_page_key(&self, page: usize) -> String {
+        if let Some(key) = PAGE_SHORTCUT_KEYS.get(page) {
+            (*key).into()
+        } else {
+            format!("plugin:{}", self.status_pages[page - PAGE_NAMES.len()].0)
+        }
+    }
+
+    #[cfg(feature="sdk-js")]
     fn handle_plugin_keyboard(&mut self, ctx: &egui::Context, env: &Env, notice_detail: bool) {
         let jump = self.plugins.take_keyboard_jump();
         if !self.open || env.screen_locked || env.fullscreen_hidden || notice_detail || self.is_editing()
@@ -4507,26 +4884,31 @@ impl App {
             self.plugin_keyboard = None;
             return;
         }
-        let Some(session) = self.plugin_keyboard.as_mut() else { return; };
+        let Some(mut session) = self.plugin_keyboard.take() else { return; };
         let focused = ctx.input(|input| input.focused);
         if !session.valid(focused) || self.plugins.keyboard_keys(&session.plugin).is_none()
             || focused && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
-            self.plugin_keyboard = None;
             return;
         }
         if focused {
             let key = ctx.input(|input| input.events.iter().rev()
                 .find_map(crate::sdk_spike::local::plugin_keyboard::digit));
             if let Some(key) = key {
-                session.send(&mut self.plugins, key);
+                let pages = self.navigation_pages().map(|page| serde_json::json!({
+                    "id": self.keyboard_page_key(page),
+                    "name": self.navigation_page_name(page),
+                })).collect();
+                session.send(&mut self.plugins, key, pages);
             }
         }
         let page = jump.and_then(|(token, page)| (focused && session.accept(&token)).then_some(page));
         if session.pending() {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
-        if let Some(page) = page.filter(|&page| self.module_on(page)) {
+        self.plugin_keyboard = Some(session);
+        let target = page.and_then(|id| self.navigation_pages().find(|&page| self.keyboard_page_key(page) == id));
+        if let Some(page) = target {
             self.show_page(page);
         }
     }
@@ -4616,8 +4998,8 @@ impl App {
         // 图标和页码点共用底部一行，按可见页面的数量整体居中。
         let dots_width = pages.iter().copied().map(dot_width).sum::<f32>() * dot_scale
             + gap * (pages.len() - 1) as f32;
-        let shortcut_slot = 26.0;
-        let group_gap = 14.0;
+        let shortcut_slot = if pages.len()>=12 {25.0}else{26.0};
+        let group_gap = if pages.len()>=12 {10.0}else{14.0};
         let shortcut_width = if shortcuts { shortcut_slot * pages.len() as f32 + group_gap } else { 0.0 };
         let mut x = (PW - dots_width - shortcut_width) / 2.0;
         let mut clicked = None;
@@ -4719,6 +5101,15 @@ impl App {
     }
 
     fn render_page(&mut self, page: usize, c: &Card, header: &Card, env: &Env, cmds: &mut Vec<Cmd>) {
+        #[cfg(all(windows, feature = "sdk-js"))]
+        if page.checked_sub(PAGE_NAMES.len()).and_then(|index| self.status_pages.get(index))
+            .is_some_and(|(id, _)| id == crate::christmas_desktop::PLUGIN_ID)
+        {
+            let visible = self.open && !env.fullscreen_hidden && !env.screen_locked;
+            if c.live { self.plugin_form_focused = false; }
+            self.christmas_page(c, header, visible);
+            return;
+        }
         #[cfg(all(windows, feature="sdk-js"))]
         if page == self.page && self.codex_live.is_configured()
             && page.checked_sub(PAGE_NAMES.len()).and_then(|index| self.status_pages.get(index))
@@ -4787,7 +5178,7 @@ impl App {
             return;
         }
         // 页面内容横向滑动，右侧操作只随切页淡入淡出，避免滑过图钉。
-        let actions=header.shifted(-self.header_music_shift(),0.0);
+        let actions=header.shifted(-self.right_header_shift(),0.0);
         #[cfg(any(feature="sdk-js",feature="sdk-wasm"))]
         if page==4 && crate::sdk_spike::live_card(c){return;}
         match page {
@@ -4806,7 +5197,7 @@ impl App {
             6 => self.page_quota(c,&actions),
             PERFORMANCE_PAGE => self.page_performance(c),
             8 => self.page_weather(c,&actions,env,cmds),
-            TIME_ISLAND_PAGE => self.page_time_island(c,header,env,cmds),
+            TIME_ISLAND_PAGE => self.page_time_island(c,&actions,env,cmds),
             BLUETOOTH_PAGE => self.page_wireless(c,env),
             CALENDAR_PAGE => self.page_calendar(c,header,env),
             _ => self.page_settings(c),
@@ -4868,6 +5259,7 @@ impl App {
                 self.pomo.phase = next;
                 self.pomo.reset_remaining(self.phase_secs(next));
                 self.pomo.running = false;
+                self.pomo.completion_pending=self.settings.notifications;
                 let reminder = match next {
                     Phase::Focus => crate::tr!("该专注时间了", "Time to focus"),
                     Phase::Rest => crate::tr!("该休息了", "Time for a break"),
@@ -4880,12 +5272,19 @@ impl App {
         self.reset_spin.step(dt);
         self.todo_pop.step(dt);
 
-        if self.module_on(WATER_PAGE) && self.water.remind && !self.health_pending[HealthReminder::Water as usize] && self.water.percent() < 100.0 && self.remind_window(env) && self.t - self.last_reminder >= self.settings.water_minutes as f64 * 60.0 {
+        if !self.settings.notifications && self.health_pending.iter().any(|pending| *pending) {
+            // 清理关闭提醒时留下的待处理状态，保留计时，恢复提醒后可以正常触发。
+            self.health_pending = [false, false];
+            model::save_health_pending(self.health_pending);
+            self.clear_module_reminders(WATER_PAGE);
+        }
+        let health_reminders_active = self.settings.notifications && self.module_on(WATER_PAGE) && self.remind_window(env);
+        if health_reminders_active && self.water.remind && !self.health_pending[HealthReminder::Water as usize] && self.water.percent() < 100.0 && self.t - self.last_reminder >= self.settings.water_minutes as f64 * 60.0 {
             self.alert("喝水时间到了", crate::tr!("休息一下，喝 {} ml 水吧", "Take a break and drink {} mL of water"; self.settings.serving_ml), 2, true);
         }
         // 专注阶段不打断，等专注结束（通常正好进入休息）再提醒。
         let focusing = self.pomo.running && self.pomo.phase == Phase::Focus;
-        if self.module_on(WATER_PAGE) && self.settings.sit_remind && !self.health_pending[HealthReminder::Sit as usize] && !focusing && self.remind_window(env) && self.t >= self.sit_due() {
+        if health_reminders_active && self.settings.sit_remind && !self.health_pending[HealthReminder::Sit as usize] && !focusing && self.t >= self.sit_due() {
             self.alert(SIT_TITLE, crate::tr!("起来走走，休息一下", "Get up and take a short walk"), 2, true);
         }
         let now = format!("{} {}", env.today, env.clock.get(..5).unwrap_or("00:00"));
@@ -4895,6 +5294,7 @@ impl App {
             let plugin_start=std::time::Instant::now();
             let calendar_on=self.module_on(CALENDAR_PAGE);
             let quota_on=self.quota_active();
+            self.plugins.update_quota_shares(&self.quota, quota_on);
             let island_visible = !env.fullscreen_hidden && !env.screen_locked;
             let shown_page = self.plugin_canvas_frame.as_ref()
                 .filter(|(page, _)| island_visible && self.open && *page == self.page)
@@ -4977,6 +5377,8 @@ impl App {
             self.clipboard.set_enabled(self.clipboard_active());
         }
         self.shelf_scroll.target = self.shelf_first as f32;
+        #[cfg(windows)]
+        self.poll_shelf_tools();
         self.shelf_scroll.step(dt);
         if let Some(at) = self.confirm_clear {
             if self.t - at > 3.0 {
@@ -5157,6 +5559,12 @@ impl App {
 
     pub fn on_drop(&mut self, files: Vec<PathBuf>) {
         if !self.settings.visible_pages[3] || files.is_empty() { return; }
+        self.shelf_tab = 0;
+        #[cfg(windows)]
+        {
+            self.shelf_tools.selection = None;
+            self.smart_shelf = Default::default();
+        }
         self.drag_hot = false;
         self.drag_departing = false;
         self.drag_saved = None;
@@ -5170,10 +5578,9 @@ impl App {
                 duplicate+=1;
                 continue;
             }
-            if self.shelf.add(&p).is_ok() {
-                self.shelf_born.insert(p.clone(), self.t);
-                added += 1;
-            }else{failed+=1;}
+            self.shelf_born.insert(p.clone(), self.t);
+            self.shelf.items.push(p);
+            added += 1;
         }
         let message=if added==0 && failed==0 {
             if duplicate==1{crate::tr!("该文件已在置物架中", "This file is already on the shelf").into()}else{crate::tr!("这些文件已在置物架中", "These files are already on the shelf").into()}
@@ -5187,14 +5594,15 @@ impl App {
         };
         self.say(message);
         if added>0 {
+            // 同一批拖入只写一次清单。
+            self.shelf.save();
             self.pet.react(PetState::Happy);
             self.shelf_first = self.shelf.items.len().saturating_sub(5);
         }
     }
 
-    /// 待办输入框：真正的 egui 文本框，放在待办卡片顶部那一行。
-    fn input_field(&mut self, ui: &mut egui::Ui, origin: Pos2, cmds: &mut Vec<Cmd>) {
-        let rect = Rect::from_min_size(origin + Vec2::new(222.0, 37.0), Vec2::new(142.0, 18.0));
+    /// 新建时在顶部输入，修改时使用该事项所在的行。
+    fn input_field(&mut self, ui: &mut egui::Ui, rect: Rect, cmds: &mut Vec<Cmd>) {
         let mut buf = std::mem::take(&mut self.buf);
         let te = egui::TextEdit::singleline(&mut buf)
             .id(egui::Id::new("todo-input"))
@@ -5202,7 +5610,7 @@ impl App {
             .margin(egui::Margin::ZERO)
             .text_color(theme::WHITE)
             .font(theme::font(size::BODY, W::Regular))
-            .hint_text(egui::RichText::new(crate::tr!("要做点什么？回车保存", "Add a task and press Enter")).color(theme::DIM).font(theme::font(size::BODY, W::Regular)))
+            .hint_text(egui::RichText::new(crate::tr!("回车保存", "Press Enter to save")).color(theme::DIM).font(theme::font(size::BODY, W::Regular)))
             .desired_width(rect.width());
         let resp = ui.put(rect, te);
         let first_focus=!self.todo_input_focused;
@@ -5218,24 +5626,26 @@ impl App {
             resp.request_focus();
             cmds.push(Cmd::Focus);
         }
-        let submit = ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if submit {
-            let text = self.buf.trim().to_string();
-            let mut added=false;
-            if let Some(i) = self.editing {
-                if !text.is_empty() && i < self.todos.items.len() {
-                    self.todos.items[i].text = text;
-                    self.todos.save();
-                }
-            } else if !text.is_empty() {
-                self.todo_first = 0;
-                self.todos.items.insert(0, model::TodoItem::new(text));
+        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            self.save_todo_input();
+            if self.adding { resp.request_focus(); }
+        }
+    }
+
+    pub(crate) fn save_todo_input(&mut self) {
+        let text = self.buf.trim();
+        if let Some(index) = self.editing {
+            if let Some(item) = self.todos.items.get_mut(index).filter(|item| !text.is_empty() && item.text != text) {
+                item.text = text.to_owned();
                 self.todos.save();
-                self.todo_pop.vel += 6.0;
-                added=true;
             }
             self.cancel_edit();
-            if added {self.open_task_reminder(0);}
+        } else if self.adding && !text.is_empty() {
+            self.todos.items.insert(0, model::TodoItem::new(text));
+            self.todos.save();
+            self.todo_first = 0;
+            self.todo_pop.vel += 6.0;
+            self.buf.clear();
         }
     }
 }

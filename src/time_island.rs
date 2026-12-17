@@ -566,13 +566,14 @@ impl App {
             let mut item = crate::model::TodoItem::new(title);
             item.due = Some(due.clone());
             list.items.push(item);
-            // 上游用 TodoList::try_save() 保留「重试」态；我们没有这个方法（移植它要改 TodoList 实现），
-            // 所以降级成 save()：写入失败时不会进入重试态，failed 保持 false。
-            list.save();
-            self.todos = list;
-            added = true;
-            self.time_island.failed = false;
-            self.time_island.agenda = None;
+            if list.try_save().is_ok() {
+                self.todos = list;
+                added = true;
+                self.time_island.failed = false;
+                self.time_island.agenda = None;
+            } else {
+                self.time_island.failed = true
+            }
         }
         let label = if added {
             crate::tr!("已设 {}","Set {}";&due[11..])

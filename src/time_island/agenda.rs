@@ -4,6 +4,10 @@ use crate::app::{CALENDAR_PAGE, TODO_PAGE};
 use chrono::{Local, NaiveDate, NaiveTime, Timelike};
 use eframe::egui;
 
+#[cfg(test)]
+#[path = "agenda_tests.rs"]
+mod tests;
+
 const ROWS: usize = 5;
 type Key = (i64, bool, bool, Option<i64>);
 
@@ -87,6 +91,10 @@ impl App {
                 if item.is_repeating() && item.due.is_some() && item.scheduled_on(&next) && !item.done_for(&next) {
                     agenda.task(i, item.due.as_deref(), &item.text, tomorrow, true);
                 }
+            }
+            for (i, item) in self.synced_tasks().enumerate().filter(|(_, t)| !t.completed) {
+                agenda.pending += 1;
+                agenda.task(self.todos.items.len() + i, item.due.as_deref(), &item.title, day, false);
             }
         }
         agenda.plans.sort_by_key(|p| p.start);

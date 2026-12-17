@@ -41,8 +41,10 @@ pub(super) const CAPABILITIES: &[Capability] = &[
     Capability { name: "card", runtime: "js", role: Role::Output(Surface::TasksCard) },
     Capability { name: "calendar.marker", runtime: "js", role: Role::Output(Surface::CalendarMarker) },
     Capability { name: "quota.source", runtime: "js", role: Role::Output(Surface::Quota) },
+    Capability { name: "quota.read", runtime: "js", role: Role::Helper },
     Capability { name: "status.page", runtime: "js", role: Role::Output(Surface::StatusPage) },
     Capability { name: "status.canvas", runtime: "js", role: Role::CanvasOutput },
+    Capability { name: "appearance.christmas", runtime: "js", role: Role::Helper },
     Capability { name: "island.pinned", runtime: "js", role: Role::Output(Surface::IslandPinned) },
     Capability { name: "settings", runtime: "*", role: Role::Helper },
     Capability { name: "timer", runtime: "js", role: Role::Helper },
@@ -51,11 +53,13 @@ pub(super) const CAPABILITIES: &[Capability] = &[
     // 动作触发的一次性 POST 数据源。复用 sdk-v1.schema.json 已预留的名字，
     // 由宿主构造请求体并发送请求，脚本仍然只接收响应正文。
     Capability { name: "network", runtime: "js", role: Role::Helper },
+    Capability { name: "apps.launch", runtime: "js", role: Role::Helper },
     Capability { name: "browser.open", runtime: "js", role: Role::Helper },
     Capability { name: "event", runtime: "js", role: Role::Helper },
     Capability { name: "notice", runtime: "js", role: Role::Helper },
     Capability { name: "file.drop", runtime: "js", role: Role::Helper },
     Capability { name: "navigation.goto", runtime: "js", role: Role::Helper },
+    Capability { name: "selection.read", runtime: "js", role: Role::Helper },
     Capability { name: "codex.tasks", runtime: "js", role: Role::Helper },
     Capability { name: "input.state", runtime: "js", role: Role::Helper },
     Capability {
@@ -142,6 +146,12 @@ pub(super) fn check(runtime: &str, owner: &str, names: &[String]) -> Result<Vec<
     }
     if seen.contains("browser.open") && !seen.contains("action") {
         return Err("打开浏览器链接需要同时声明 action".into());
+    }
+    if seen.contains("quota.read") && owner != "status" {
+        return Err("AI 额度只读权限仅适用于独立状态页".into());
+    }
+    if seen.contains("apps.launch") && (!cfg!(windows) || owner != "status" || !seen.contains("action")) {
+        return Err("本机应用启动需要 Windows 独立状态页和 action 能力".into());
     }
     // POST 数据源只能在状态页里由用户点击触发，避免脚本定时把输入悄悄外发或反复计费。
     if seen.contains("network")
