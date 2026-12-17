@@ -17,8 +17,8 @@ BEGIN
             VALUE "InternalName", "Daozai"
             VALUE "OriginalFilename", "daozai.exe"
             VALUE "ProductName", "岛仔 Daozai"
-            VALUE "ProductVersion", "0.6.75-fork"
-            VALUE "FileVersion", "0.6.75-fork"
+            VALUE "ProductVersion", "0.6.75-fork.2"
+            VALUE "FileVersion", "0.6.75-fork.2"
         END
     END
     BLOCK "VarFileInfo"
