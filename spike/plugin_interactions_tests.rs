@@ -1465,65 +1465,72 @@ function action(input) {
     }
 
     // 第二段：容量上限（独立 fixture，避免重复安装同一插件 ID）。
-    // 14 个互不相同的动作：1 running + 12 queued + 1 overflow。
     let fixture = Fixture::new()?;
-    let mut script = String::from(r#"
+    fs::write(fixture.root.join("main.js"), r#"
 function refresh({storage}) {
     return {storage, status:{state:"idle",label:"上限测试",
-        fields:[{key:"note",label:"便签",max:80,multiline:true}],
-        actions:[{id:"running",label:"执行"}"#);
-    for i in 0..12 {
-        script.push_str(&format!(r#",{{id:"q{}",label:"队列{}"}}"#, i, i));
-    }
-    script.push_str(r#",{id:"overflow",label:"溢出"}]};
+        actions:[{id:"running",label:"执行"}],
+        items:[{label:"排队",action:"queued"},{label:"溢出",action:"overflow"}]}};
 }
 function action(input) {
     const storage = {order:[...(input.storage?.order || []), input.action.id]};
     return refresh({storage});
-}"#);
-    fs::write(fixture.root.join("main.js"), script)?;
+}"#)?;
     let mut host = fixture.host()?;
+    assert!(
+        matches!(host.status_page(ID), Some((_, Some(_), StatusHealth::Ready))),
+        "容量夹具必须处于有效就绪状态"
+    );
+    assert!(host.status[ID].as_ref().is_ok(), "容量夹具状态输出必须有效");
     let current = revision(&host);
     let ctx = egui::Context::default();
 
-    // 1) running 按钮先提交并 tick，使其在 jobs 执行中（不占 calls 长度）。
+    // running 在 jobs 中执行，不占 calls 的待处理长度；执行中重复提交仍须去重。
     assert!(host.submit_action(&ctx, ID, current, ClickTarget::Button(0)), "running 应成功提交");
     host.tick(true, true, TODAY);
     assert!(host.jobs.contains_key(ID), "running 应处于执行状态");
-
-    // 容量满前去重：重复 running 与重复 queued 均被拒绝。
     assert!(!host.submit_action(&ctx, ID, current, ClickTarget::Button(0)), "running 执行中重复提交应被去重");
 
-    // 2) 12 个互不相同的 queued 动作填满待处理队列（不复用 running）。
-    for i in 0..12 {
-        assert!(host.submit_action(&ctx, ID, current, ClickTarget::Button(i + 1)),
-                "第 {} 个 queued 动作应成功入队", i);
-    }
-    // 重复 queued 动作被拒绝。
-    assert!(!host.submit_action(&ctx, ID, current, ClickTarget::Button(1)), "重复 queued 动作应被去重");
+    // 真实点击先入队 queued，并验证未满时已排队动作的重复提交会被拒绝。
+    assert!(host.submit_action(&ctx, ID, current, ClickTarget::Item(0)), "queued 应成功排队");
+    assert!(!host.submit_action(&ctx, ID, current, ClickTarget::Item(0)), "已排队的 queued 不得重复入队");
 
-    // 待处理队列恰好为上限 12（running 在 jobs 中，不占 calls）。
+    // UI 合法上限只有 3 buttons + 8 items，无法靠点击填满 12；此处预置内部
+    // 待处理队列，仅容量边界测试使用。追加在 queued 后面，保持实际点击的 FIFO 位置。
+    for i in 0..(super::interactions::MAX_QUEUED_STATUS_ACTIONS - 1) {
+        host.interactions.calls.entry(ID.into()).or_default().push_back(Call::Action {
+            id: format!("seed-{i}"), form: Values::new(), entry: None,
+        });
+    }
+    let queue = host.interactions.calls.get(ID).expect("预置后必须存在待处理队列");
+    assert_eq!(queue.len(), super::interactions::MAX_QUEUED_STATUS_ACTIONS, "待处理队列应恰好为 12");
+    let queued: Vec<String> = queue.iter()
+        .filter_map(|call| call.action().map(|(id, _)| id.to_owned()))
+        .collect();
+    let mut pending = vec!["queued".to_owned()];
+    for i in 0..(super::interactions::MAX_QUEUED_STATUS_ACTIONS - 1) {
+        pending.push(format!("seed-{i}"));
+    }
+    assert_eq!(queued, pending, "queued 应在前，11 个预置动作应按 FIFO 顺序随后");
+
+    // overflow 是从未出现的真实动作，队列已满时必须因容量被拒绝，而非因去重。
+    assert!(!host.submit_action(&ctx, ID, current, ClickTarget::Item(1)), "队列满后不得再接受 overflow 动作");
     assert_eq!(
         host.interactions.calls.get(ID).map(|queue| queue.len()),
         Some(super::interactions::MAX_QUEUED_STATUS_ACTIONS),
-        "待处理队列应恰好为 12"
+        "overflow 被拒绝后队列长度应保持 12"
     );
-
-    // 3) 第 14 个从未出现的动作 overflow 必须因队列已满被拒绝（不是去重）。
-    assert!(!host.submit_action(&ctx, ID, current, ClickTarget::Button(13)),
-            "队列满后不得再接受 overflow 动作");
 
     settle(&mut host);
     let order: Vec<String> = host.records[ID].storage["order"]
         .as_array().unwrap()
         .iter().map(|value| value.as_str().unwrap().to_owned())
         .collect();
-    // running + 12 个 queued = 13 项，顺序与提交一致，且不包含 overflow。
+    // running 先执行；其后保持 queued + seed-0..seed-10 的待处理 FIFO，共 13 项。
     let mut expected = vec!["running".to_owned()];
-    for i in 0..12 {
-        expected.push(format!("q{}", i));
-    }
-    assert_eq!(order, expected, "应按 running + 12 个 queued 的顺序执行，且不包含 overflow");
+    expected.extend(pending);
+    assert_eq!(order, expected, "执行顺序应为 running + queued + 11 个 seed");
+    assert_eq!(order.len(), super::interactions::MAX_QUEUED_STATUS_ACTIONS + 1);
     assert!(!order.contains(&"overflow".to_owned()));
     Ok(())
 }
