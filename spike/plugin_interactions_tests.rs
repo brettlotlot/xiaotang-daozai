@@ -808,7 +808,7 @@ fn status_page_egui_button_submits_masked_form_and_updates_output() -> Result<()
 
 #[test]
 fn status_page_readonly_result_accepts_selection_but_not_edits() -> Result<()> {
-    use super::super::management_test::{click_at, frame};
+    use super::super::management_test::{click_at, frame, has_text};
     use crate::paint::Card;
 
     let fixture = Fixture::new()?;
@@ -834,8 +834,27 @@ function refresh() {
     let id = egui::Id::new(("plugin-field", ID, current, "result", true)).with("value");
     let pos = ctx.read_response(id).unwrap().rect.center();
     click_at(&ctx, pos, &mut draw);
-    frame(&ctx, vec![egui::Event::Text("篡改".into())], &mut draw);
-    assert_eq!(host.interactions.forms[ID].values["result"], "只读译文");
+    let output = frame(&ctx, vec![egui::Event::Text("篡改".into())], &mut draw);
+
+    // 只读字段的编辑只发生在本帧临时副本，不写回表单草稿：
+    // 草稿要么根本不存在，要么不含 result 键。
+    assert!(
+        host.interactions.forms.get(ID).is_none_or(|draft| !draft.values.contains_key("result")),
+        "只读字段不得在表单草稿中写入 result"
+    );
+    // 界面上仍显示脚本提供的原始译文。
+    assert!(has_text(&output, "只读译文"), "界面仍应显示原始只读译文");
+    // 任何 Text shape 的内容都不得包含"篡改"（实际篡改会附加于原内容，不能查等值）。
+    for shape in &output.shapes {
+        if let egui::Shape::Text(text) = &shape.shape {
+            assert!(
+                !text.galley.text().contains("篡改"),
+                "只读字段的界面文本不应包含篡改内容，实际为：{:?}",
+                text.galley.text()
+            );
+        }
+    }
+    // 不应触发任何动作调用。
     assert!(!host.interactions.has_call(ID));
     Ok(())
 }
@@ -1413,8 +1432,10 @@ function action(i) { return refresh(i); }
 
 #[test]
 fn action_queue_deduplicates_same_action_and_enforces_limit() -> Result<()> {
-    let fixture = Fixture::new()?;
-    fs::write(fixture.root.join("main.js"), r#"
+    // 第一段：去重语义（独立 fixture）。
+    {
+        let fixture = Fixture::new()?;
+        fs::write(fixture.root.join("main.js"), r#"
 function refresh({storage}) {
     return {storage, status:{state:"idle",label:"队列测试",
         fields:[{key:"note",label:"便签",max:80,multiline:true}],
@@ -1426,65 +1447,83 @@ function action(input) {
     if (id === "save") storage.note = form.note;
     return refresh({storage});
 }"#)?;
-    let mut host = fixture.host()?;
-    let current = revision(&host);
-    let ctx = egui::Context::default();
+        let mut host = fixture.host()?;
+        let current = revision(&host);
+        let ctx = egui::Context::default();
 
-    // 第一次提交 save 应成功
-    assert!(queue_note(&mut host, current, "第一次保存"));
-    host.tick(true, true, TODAY);
-    assert!(host.jobs.contains_key(ID), "save 应进入执行队列");
+        assert!(queue_note(&mut host, current, "第一次保存"));
+        host.tick(true, true, TODAY);
+        assert!(host.jobs.contains_key(ID), "save 应进入执行队列");
+        assert!(!queue_note(&mut host, current, "重复保存"), "同一动作执行期间不得重复入队");
 
-    // 同一动作在执行期间重复提交应被拒绝
-    assert!(!queue_note(&mut host, current, "重复保存"), "同一动作执行期间不得重复入队");
+        assert!(host.submit_action(&ctx, ID, current, ClickTarget::Button(1)), "不同动作应可排队");
+        // 已排队动作也不得重复。
+        assert!(!host.submit_action(&ctx, ID, current, ClickTarget::Button(1)), "已排队动作不得重复入队");
+        settle(&mut host);
+        assert_eq!(host.records[ID].storage["order"], json!(["save", "filter"]));
+        drop(host);
+    }
 
-    // 不同动作可以排队
-    assert!(host.submit_action(&ctx, ID, current, ClickTarget::Button(1)), "不同动作应可排队");
-    settle(&mut host);
-    assert_eq!(host.records[ID].storage["order"], json!(["save", "filter"]));
-
-    // 队列上限测试：3 个按钮动作 + 8 个不同条目动作，提供 11 个唯一动作 id。
-    // 先让按钮 0 进入执行态，再把 12 个目标放入队列；第 13 次提交若仍复用
-    // 已排队动作，容量检查失效时也会被去重逻辑拒绝，无法证明上限生效。
-    fs::write(fixture.root.join("main.js"), r#"
+    // 第二段：容量上限（独立 fixture，避免重复安装同一插件 ID）。
+    // 14 个互不相同的动作：1 running + 12 queued + 1 overflow。
+    let fixture = Fixture::new()?;
+    let mut script = String::from(r#"
 function refresh({storage}) {
     return {storage, status:{state:"idle",label:"上限测试",
         fields:[{key:"note",label:"便签",max:80,multiline:true}],
-        actions:[{id:"run",label:"执行"},{id:"run2",label:"执行2"},{id:"run3",label:"执行3"}],
-        items:Array.from({length:8}, (_,i)=>({label:"项目"+i,action:"item"+i}))}};
+        actions:[{id:"running",label:"执行"}"#);
+    for i in 0..12 {
+        script.push_str(&format!(r#",{{id:"q{}",label:"队列{}"}}"#, i, i));
+    }
+    script.push_str(r#",{id:"overflow",label:"溢出"}]};
 }
 function action(input) {
     const storage = {order:[...(input.storage?.order || []), input.action.id]};
     return refresh({storage});
-}"#)?;
-    host = fixture.host()?;
+}"#);
+    fs::write(fixture.root.join("main.js"), script)?;
+    let mut host = fixture.host()?;
     let current = revision(&host);
+    let ctx = egui::Context::default();
 
-    // 先执行一个动作，再排队 12 个不同目标（3 按钮 + 8 条目 = 11 个，第 12 个复用按钮）。
-    assert!(host.submit_action(&ctx, ID, current, ClickTarget::Button(0)));
+    // 1) running 按钮先提交并 tick，使其在 jobs 执行中（不占 calls 长度）。
+    assert!(host.submit_action(&ctx, ID, current, ClickTarget::Button(0)), "running 应成功提交");
     host.tick(true, true, TODAY);
-    assert!(host.jobs.contains_key(ID), "第一个动作应进入执行队列");
-    for i in 1..12 {
-        let target = if i < 3 {
-            ClickTarget::Button(i)
-        } else {
-            ClickTarget::Item(i - 3)
-        };
-        assert!(host.submit_action(&ctx, ID, current, target),
-                "第 {} 个动作目标应成功入队", i + 1);
-    }
-    // 第 12 个排队目标复用按钮（已执行完，不在队列中）
-    // 注意：Button(0) 的动作 id 是 "run"，与条目不同（条目是 "item0".."item7"），
-    // 因此不会触发去重，可以再次入队。
-    assert!(host.submit_action(&ctx, ID, current, ClickTarget::Button(0)),
-            "第 12 个动作目标应成功入队");
+    assert!(host.jobs.contains_key(ID), "running 应处于执行状态");
 
-    // 第 13 个不同目标必须因队列已满被拒绝，而不是因动作去重被拒绝。
-    assert!(!host.submit_action(&ctx, ID, current, ClickTarget::Item(0)),
-            "队列满后不得再接受任何动作目标");
+    // 容量满前去重：重复 running 与重复 queued 均被拒绝。
+    assert!(!host.submit_action(&ctx, ID, current, ClickTarget::Button(0)), "running 执行中重复提交应被去重");
+
+    // 2) 12 个互不相同的 queued 动作填满待处理队列（不复用 running）。
+    for i in 0..12 {
+        assert!(host.submit_action(&ctx, ID, current, ClickTarget::Button(i + 1)),
+                "第 {} 个 queued 动作应成功入队", i);
+    }
+    // 重复 queued 动作被拒绝。
+    assert!(!host.submit_action(&ctx, ID, current, ClickTarget::Button(1)), "重复 queued 动作应被去重");
+
+    // 待处理队列恰好为上限 12（running 在 jobs 中，不占 calls）。
+    assert_eq!(
+        host.interactions.calls.get(ID).map(|queue| queue.len()),
+        Some(super::interactions::MAX_QUEUED_STATUS_ACTIONS),
+        "待处理队列应恰好为 12"
+    );
+
+    // 3) 第 14 个从未出现的动作 overflow 必须因队列已满被拒绝（不是去重）。
+    assert!(!host.submit_action(&ctx, ID, current, ClickTarget::Button(13)),
+            "队列满后不得再接受 overflow 动作");
 
     settle(&mut host);
-    let order = host.records[ID].storage["order"].as_array().unwrap();
-    assert_eq!(order.len(), 12, "应恰好执行 12 个动作");
+    let order: Vec<String> = host.records[ID].storage["order"]
+        .as_array().unwrap()
+        .iter().map(|value| value.as_str().unwrap().to_owned())
+        .collect();
+    // running + 12 个 queued = 13 项，顺序与提交一致，且不包含 overflow。
+    let mut expected = vec!["running".to_owned()];
+    for i in 0..12 {
+        expected.push(format!("q{}", i));
+    }
+    assert_eq!(order, expected, "应按 running + 12 个 queued 的顺序执行，且不包含 overflow");
+    assert!(!order.contains(&"overflow".to_owned()));
     Ok(())
 }
