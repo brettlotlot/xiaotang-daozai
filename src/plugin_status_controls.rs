@@ -313,12 +313,19 @@ impl<'a> Interaction<'a> {
         let submitted = field.multiline && !field.readonly && c.live && self.enabled
             && ui.memory(|memory| memory.has_focus(input_id))
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::Enter));
-        // 只读文本仍允许聚焦、选择和滚动；修改只发生在本帧的临时副本，
-        // 下面的写回条件会拒绝它进入表单草稿或提交给脚本。
-        let mut input = if field.multiline {
-            egui::TextEdit::multiline(&mut value)
+        // &str 的 TextBuffer 实现不可变：只读字段仍可聚焦、选择和滚动，但
+        // 输入事件既不会改变当帧的 Galley，也不会写入表单草稿。
+        let mut readonly_value;
+        let text: &mut dyn egui::TextBuffer = if field.readonly {
+            readonly_value = value.as_str();
+            &mut readonly_value
         } else {
-            egui::TextEdit::singleline(&mut value).vertical_align(egui::Align::Center)
+            &mut value
+        };
+        let mut input = if field.multiline {
+            egui::TextEdit::multiline(text)
+        } else {
+            egui::TextEdit::singleline(text).vertical_align(egui::Align::Center)
         }
             .id(input_id)
             .font(c.font(size::BODY, W::Regular))
